@@ -27,7 +27,10 @@ const CONFIG = {
   // --- זיהוי חשבוניות במייל ---
   OWNER_NAMES: ['אבי לאון', 'לאון אבי', 'avi leon', 'leon avi'],
   OSEK_NUMBER: '',              // מספר עוסק מורשה (ספרות בלבד) — מומלץ למלא, מזהה גם חשבוניות בלי שם מלא
-  EXCLUDE_NAMES: ['ויביט', 'vibit ltd', 'vibit בע'], // חשבונית שמופיע בה שם החברה = על שם החברה → לא נשלחת
+  EXCLUDE_NAMES: ['ויביט', 'vibit', '513435909'], // ויביט (שם / ח.פ.) מופיע בחשבונית → לא נשלח. כתובות מייל/אתר vibit לא נספרות
+  EXCLUDE_SUBJECTS: ['דוח ריכוז מסמכים'],         // דוחות Cardcom על מסמכים שהופקו (הכנסות) → לא נשלח
+  MIN_OCR_CHARS: 40,            // פחות מזה = ה-OCR לא הצליח לקרוא → לא שולח, מסמן osek-needs-review
+  MARK_SENT_AS_READ: true,      // מייל שטופל ונשלח לרו"ח מסומן כנקרא
   SAVE_EMAIL_INVOICES_TO_DRIVE: true, // חשבונית שנשלחה מהמייל נשמרת גם בתיקיית החודש ← "הקבצים שנשלחו"
   INVOICE_WORDS:['חשבונית', 'קבלה', 'invoice', 'receipt'],
   GMAIL_QUERY: 'newer_than:3d -in:sent -in:chats -in:spam -in:trash -from:me ' +
@@ -40,6 +43,7 @@ const CONFIG = {
   LABEL_CHECKED: 'osek-checked',
   LABEL_SENT: 'osek-sent-to-accountant',
   LABEL_NOT_MINE: 'osek-not-mine',
+  LABEL_REVIEW: 'osek-needs-review',
 
   // --- בדיקות ---
   TEST_MODE: false,             // true = הכל נשלח אליך במקום לרו"ח
@@ -125,9 +129,14 @@ function scanInvoices_(started) {
       continue; // לא מסמן — יינסה שוב בריצה הבאה
     }
     const add = [labels[CONFIG.LABEL_CHECKED]];
-    if (result === 'sent') add.push(labels[CONFIG.LABEL_SENT]);
-    if (result === 'not_mine') add.push(labels[CONFIG.LABEL_NOT_MINE]);
-    Gmail.Users.Messages.modify({ addLabelIds: add }, 'me', id);
+    const remove = [];
+    if (result.indexOf('sent') !== -1) {
+      add.push(labels[CONFIG.LABEL_SENT]);
+      if (CONFIG.MARK_SENT_AS_READ) remove.push('UNREAD');
+    }
+    if (result.indexOf('not_mine') !== -1) add.push(labels[CONFIG.LABEL_NOT_MINE]);
+    if (result.indexOf('review') !== -1) add.push(labels[CONFIG.LABEL_REVIEW]);
+    Gmail.Users.Messages.modify({ addLabelIds: add, removeLabelIds: remove }, 'me', id);
   }
 }
 
@@ -136,6 +145,7 @@ function processMessage_(id, since) {
   const msg = GmailApp.getMessageById(id);
   if (msg.getDate().getTime() < since) return 'checked';
   if (/webenefit\.co\.il/i.test(msg.getFrom() + msg.getTo())) return 'checked';
+  if (CONFIG.EXCLUDE_SUBJECTS.some(s => msg.getSubject().indexOf(s) !== -1)) return 'not_mine';
 
   const owner = ownerNeedles_();
   const exclude = needles_(CONFIG.EXCLUDE_NAMES);
@@ -152,14 +162,16 @@ function processMessage_(id, since) {
   const hashes = loadHashes_();
   const matched = [];
   let sawInvoice = false;
+  let needsReview = false;
 
   for (const att of atts) {
     const blob = att.copyBlob();
     const text = extractText_(blob);
+    if (compact_(text).length < CONFIG.MIN_OCR_CHARS) { needsReview = true; continue; } // לא נקרא → לא שולח
     const haystack = msg.getSubject() + '\n' + att.getName() + '\n' + text;
     if (!hasAny_(haystack, invoiceWords)) continue;
     sawInvoice = true;
-    if (hasAny_(text, exclude)) continue;          // על שם החברה (ויביט) → לא נשלח
+    if (hasAny_(stripOwnContacts_(text), exclude)) continue; // ויביט (שם/ח.פ.) → לא נשלח
     // על שם אבי לאון, או בלי שם לקוח בכלל → נשלח
     const h = md5_(blob);
     if (hashes.indexOf(h) !== -1) continue;        // כבר נשלח
@@ -177,13 +189,13 @@ function processMessage_(id, since) {
     sendInChunks_(subject, body, matched.map(x => x.blob));
     rememberHashes_(matched.map(x => x.hash));
     saveToMonthFolder_(matched.map(x => x.blob), msg.getDate());
-    return 'sent';
+    return needsReview ? 'sent+review' : 'sent';
   }
 
   // מייל בלי קובץ מצורף (קישור לחשבונית בגוף המייל) — מעביר את המייל עצמו
   if (atts.length === 0) {
     const text = msg.getSubject() + '\n' + msg.getPlainBody();
-    if (hasAny_(text, invoiceWords) && hasAny_(text, owner) && !hasAny_(text, exclude)) {
+    if (hasAny_(text, invoiceWords) && hasAny_(text, owner) && !hasAny_(stripOwnContacts_(text), exclude)) {
       msg.forward(recipient_(), { subject: subject, name: CONFIG.SENDER_NAME });
       saveToMonthFolder_([emailAsPdf_(msg)], msg.getDate());
       return 'sent';
@@ -191,7 +203,15 @@ function processMessage_(id, since) {
     return 'checked';
   }
 
+  if (needsReview) return 'review';
   return sawInvoice ? 'not_mine' : 'checked';
+}
+
+/** מסיר כתובות מייל ואתר (avi@vibit.co.il, vibit.co.il) כדי שלא ייחשבו "על שם ויביט". */
+function stripOwnContacts_(text) {
+  return String(text || '')
+    .replace(/[\w.+-]+@[\w.-]+/g, ' ')
+    .replace(/(https?:\/\/)?(www\.)?vibit\.co\.il\S*/gi, ' ');
 }
 
 /**
@@ -230,7 +250,7 @@ function extractText_(blob) {
     const file = Drive.Files.create(
       { name: 'osek-ocr-tmp-' + Date.now(), mimeType: MimeType.GOOGLE_DOCS },
       blob,
-      { ocrLanguage: 'he', fields: 'id' }
+      { ocrLanguage: 'iw' } // Drive דורש 'iw' לעברית ('he' נכשל ב-Invalid Value)
     );
     id = file.id;
     return DocumentApp.openById(id).getBody().getText();
@@ -462,7 +482,7 @@ function rememberHashes_(list) {
 }
 
 function getLabelIds_() {
-  const wanted = [CONFIG.LABEL_CHECKED, CONFIG.LABEL_SENT, CONFIG.LABEL_NOT_MINE];
+  const wanted = [CONFIG.LABEL_CHECKED, CONFIG.LABEL_SENT, CONFIG.LABEL_NOT_MINE, CONFIG.LABEL_REVIEW];
   const existing = (Gmail.Users.Labels.list('me').labels || []);
   const map = {};
   wanted.forEach(name => {
@@ -538,4 +558,19 @@ function markAsSentWithoutEmail_(fileId, monthFolderId) {
 function skipSpaceIt() {
   markAsSentWithoutEmail_('1b94cvwiuLLjVZkT8ZndRFGGj8qmWVQQj', '1WZWP10nobAViBKSUJua3Q8P1_EX1wu5-'); // 2026-12
   console.log('ספייס איט הועבר ל"הקבצים שנשלחו" בלי שליחה');
+}
+
+/** בדיקה: מריץ OCR על קובץ Drive ומדפיס מה נקרא. */
+function debugOcr() {
+  const blob = DriveApp.getFileById('15Q06J12-8ZLINx2jdjLqJOJfe6Rq7CYk').getBlob();
+  const t = extractText_(blob);
+  console.log('אורך: ' + compact_(t).length + ' | ויביט? ' + hasAny_(stripOwnContacts_(t), needles_(CONFIG.EXCLUDE_NAMES)));
+  console.log(t.slice(0, 400));
+}
+
+/** מסמן כנקראו את כל המיילים שכבר נשלחו לרו"ח (תווית osek-sent-to-accountant). */
+function markSentAsRead() {
+  const ids = (Gmail.Users.Messages.list('me', { q: 'label:' + CONFIG.LABEL_SENT + ' is:unread', maxResults: 100 }).messages || []).map(m => m.id);
+  if (ids.length) Gmail.Users.Messages.batchModify({ ids: ids, removeLabelIds: ['UNREAD'] }, 'me');
+  console.log('סומנו כנקראו: ' + ids.length);
 }
