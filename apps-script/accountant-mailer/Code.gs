@@ -28,7 +28,9 @@ const CONFIG = {
   OWNER_NAMES: ['אבי לאון', 'לאון אבי', 'avi leon', 'leon avi'],
   OSEK_NUMBER: '',              // מספר עוסק מורשה (ספרות בלבד) — מומלץ למלא, מזהה גם חשבוניות בלי שם מלא
   EXCLUDE_NAMES: ['ויביט פיתוח תוכנה ואינטרנט', '513435909'], // שם החברה המלא או ח.פ. ויביט → לא נשלח ("ויביט" לבד — כן נשלח)
-  EXCLUDE_SUBJECTS: ['דוח ריכוז מסמכים'],         // דוחות Cardcom על מסמכים שהופקו (הכנסות) → לא נשלח
+  EXCLUDE_SUBJECTS: ['דוח ריכוז מסמכים'],
+  OWN_OSEK_ID: '034463471',     // מסמך שהעוסק הוציא (מנפיק: "בית תוכנה 034463471") → לא נשלח, גם כשלקוח שולח אותו חזרה
+  OWN_ISSUER_LABEL: 'בית תוכנה',         // דוחות Cardcom על מסמכים שהופקו (הכנסות) → לא נשלח
   MIN_OCR_CHARS: 40,            // פחות מזה = ה-OCR לא הצליח לקרוא → לא שולח, מסמן osek-needs-review
   MARK_SENT_AS_READ: true,      // מייל שטופל ונשלח לרו"ח מסומן כנקרא
   SAVE_EMAIL_INVOICES_TO_DRIVE: true, // חשבונית שנשלחה מהמייל נשמרת גם בתיקיית החודש ← "הקבצים שנשלחו"
@@ -163,6 +165,7 @@ function processMessage_(id, since) {
   const matched = [];
   let sawInvoice = false;
   let needsReview = false;
+  let ownDoc = false;
 
   for (const att of atts) {
     const blob = att.copyBlob();
@@ -172,6 +175,7 @@ function processMessage_(id, since) {
     if (!hasAny_(haystack, invoiceWords)) continue;
     sawInvoice = true;
     if (hasAny_(stripOwnContacts_(text), exclude)) continue; // ויביט (שם/ח.פ.) → לא נשלח
+    if (isOwnIssued_(text)) { ownDoc = true; continue; }     // חשבונית שאני הוצאתי ללקוח → לא נשלח
     // על שם אבי לאון, או בלי שם לקוח בכלל → נשלח
     const h = md5_(blob);
     if (hashes.indexOf(h) !== -1) continue;        // כבר נשלח
@@ -204,7 +208,25 @@ function processMessage_(id, since) {
   }
 
   if (needsReview) return 'review';
-  return sawInvoice ? 'not_mine' : 'checked';
+  return (sawInvoice || ownDoc) ? 'not_mine' : 'checked';
+}
+
+/** האם המסמך הונפק על ידי העוסק עצמו: "בית תוכנה" צמוד (עד 40 תווים) למספר העוסק, בכל כיוון קריאה. */
+function isOwnIssued_(text) {
+  const c = compact_(text);
+  const id = String(CONFIG.OWN_OSEK_ID).replace(/\D/g, '');
+  const label = compact_(CONFIG.OWN_ISSUER_LABEL);
+  const labels = [label, label.split('').reverse().join('')];
+  const ids = [id, id.split('').reverse().join('')];
+  for (const i of ids) {
+    let p = c.indexOf(i);
+    while (p !== -1) {
+      const win = c.slice(Math.max(0, p - 40), p + i.length + 40);
+      if (labels.some(l => win.indexOf(l) !== -1)) return true;
+      p = c.indexOf(i, p + 1);
+    }
+  }
+  return false;
 }
 
 /** מסיר כתובות מייל ואתר (avi@vibit.co.il, vibit.co.il) כדי שלא ייחשבו "על שם ויביט". */
@@ -573,4 +595,13 @@ function markSentAsRead() {
   const ids = (Gmail.Users.Messages.list('me', { q: 'label:' + CONFIG.LABEL_SENT + ' is:unread', maxResults: 100 }).messages || []).map(m => m.id);
   if (ids.length) Gmail.Users.Messages.batchModify({ ids: ids, removeLabelIds: ['UNREAD'] }, 'me');
   console.log('סומנו כנקראו: ' + ids.length);
+}
+
+/** בדיקה: OCR על החשבונית 5002 מהמייל של תמורה — אמור להיות "שלי". */
+function debugOwn() {
+  const att = GmailApp.getMessageById('1a29e1fd88a0ecee').getAttachments()[0];
+  const t = extractText_(att.copyBlob());
+  console.log('אורך: ' + compact_(t).length + ' | שלי? ' + isOwnIssued_(t));
+  const mn = DriveApp.getFileById('1oM6eYC2wkwZxuRnpRDTYnmM2f6IroHfv').getBlob(); // MyNames — חשבונית ספק
+  console.log('MyNames שלי? ' + isOwnIssued_(extractText_(mn)));
 }
