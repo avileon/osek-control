@@ -1,14 +1,14 @@
 /**
  * osek-accountant-mailer — אבי לאון עוסק מורשה
  *
- * רץ ב-Google Apps Script (בשרתי Google, בלי תוכנה חיצונית).
- * טריגר אחד כל 10 דקות (tick):
- *   1. סורק את Gmail — כל חשבונית במייל (על שם אבי לאון או בלי שם; לא על שם ויביט) נשלחת מיד לרו"ח
- *      ונשמר בתיקיית החודש ב-Drive (בתוך "הקבצים שנשלחו").
- *   2. מ-18:00 (פעם ביום) — שולח לרו"ח את הקבצים החדשים בתיקיית החודש ב-Drive
- *      ומעביר אותם לתת-תיקייה "הקבצים שנשלחו".
+ * רץ ב-Google Apps Script. טריגר אחד כל 10 דקות (tick):
+ *   1. חשבוניות מס מהמייל נשמרות בתיקיית החודש ב-Drive.
+ *   2. כל קובץ חדש בתיקיית החודש נכנס לגיליון "הוצאות" בסטטוס "ממתין".
+ *   3. הכנסות אשראי נקלטות מדוח העסקאות היומי של Cardcom לגיליון "הכנסות".
+ *   4. רק שורה שסומנה "לשלוח" נשלחת לרו"ח.
+ *   5. אחרי 18:00 נשלח סיכום יומי לאבי.
  *
- * התקנה: ראו README.md. אחרי הדבקה — להריץ setup() פעם אחת.
+ * ידני: testSyncNow, testSummaryNow, testScanNow, setup, uninstall
  */
 
 const CONFIG = {
@@ -17,9 +17,8 @@ const CONFIG = {
   SENDER_NAME: 'אבי לאון - עוסק מורשה',
   TIMEZONE: 'Asia/Jerusalem',
 
-  // --- שליחה יומית מתיקיית החודש ---
-  DAILY_SEND_HOUR: 18,          // 18:00–18:10 (הטריגר רץ כל 10 דק')
-  SEND_ONLY_NEW: true,          // true = רק קבצים שעוד לא נשלחו. false = כל התיקייה כל יום
+  // --- סיכום יומי ותיקיות ---
+  DAILY_SEND_HOUR: 18,          // סיכום יומי לאבי, 18:05-18:20
   SENT_SUBFOLDER_NAME: 'הקבצים שנשלחו', // אחרי שליחה הקובץ עובר לכאן (בתוך תיקיית החודש)
   SKIPPED_SUBFOLDER_NAME: 'לא נשלח - ויביט או חשבונית שלי', // קבצים בתיקיית החודש שנחסמו בשליחה היומית
   PREV_MONTH_GRACE_DAYS: 5,     // בימים 1–5 בחודש בודק גם את תיקיית החודש הקודם (קבצים שנוספו אחרי 18:00 ביום האחרון)
@@ -44,7 +43,9 @@ const CONFIG = {
   MAX_RUNTIME_MS: 4.5 * 60 * 1000,
 
   LABEL_CHECKED: 'osek-checked',
-  LABEL_SENT: 'osek-sent-to-accountant',
+  LABEL_SENT: 'osek-sent-to-accountant', // היסטורי, לפני 24/12/2026
+  LABEL_IN_SHEET: 'osek-in-sheet',       // נשמר ב-Drive ונכנס לגיליון, ממתין לאישור
+  LABEL_INCOME: 'osek-income',           // דוח Cardcom שנקלט להכנסות
   LABEL_NOT_MINE: 'osek-not-mine',
   LABEL_REVIEW: 'osek-needs-review',
   LABEL_NOT_INVOICE: 'osek-not-invoice', // מזכיר חשבונית/קבלה אבל אינו חשבונית מס → לא נשלח
@@ -58,20 +59,6 @@ const HASH_STORE_MAX = 220;
 
 /* ============================== טריגר ============================== */
 
-function tick() {
-  const lock = LockService.getScriptLock();
-  if (!lock.tryLock(5000)) return;
-  const started = Date.now();
-  try {
-    scanInvoices_(started);
-    maybeDailySend_();
-  } catch (e) {
-    notifyError_(e);
-    throw e;
-  } finally {
-    lock.releaseLock();
-  }
-}
 
 /** להריץ פעם אחת אחרי ההדבקה. יוצר טריגר, תוויות, ומתחיל לסרוק מיילים מעכשיו והלאה. */
 function setup() {
@@ -86,20 +73,6 @@ function setup() {
   console.log('הותקן. סריקת מיילים מ-' + new Date(Number(props.getProperty('SCAN_SINCE_MS'))));
 }
 
-/** אופציונלי: מסמן את כל מה שכבר נמצא בתיקיות החודש (הנוכחי והקודם) כ"נשלח", כדי שלא יישלח שוב. */
-function markExistingAsSent() {
-  const now = new Date();
-  const today = fmt_(now, 'yyyy-MM-dd');
-  monthsToCheck_(now, true).forEach(({ y, m }) => {
-    findMonthFolders_(y, m).forEach(folder => {
-      listFolderFiles_(folder.getId()).forEach(f => markFileSent_(f, today, folder));
-    });
-  });
-  console.log('סומן.');
-}
-
-/** בדיקה ידנית: שליחה יומית מיידית (מתעלם מהשעה). */
-function testDailySendNow() { dailySend_(new Date()); }
 
 /** בדיקה ידנית: סריקת מיילים מיידית. */
 function testScanNow() { scanInvoices_(Date.now()); }
@@ -134,8 +107,8 @@ function scanInvoices_(started) {
     }
     const add = [labels[CONFIG.LABEL_CHECKED]];
     const remove = [];
-    if (result.indexOf('sent') !== -1) {
-      add.push(labels[CONFIG.LABEL_SENT]);
+    if (result.indexOf('saved') !== -1) {
+      add.push(labels[CONFIG.LABEL_IN_SHEET]);
       if (CONFIG.MARK_SENT_AS_READ) remove.push('UNREAD');
     }
     if (result.indexOf('not_mine') !== -1) add.push(labels[CONFIG.LABEL_NOT_MINE]);
@@ -187,18 +160,9 @@ function processMessage_(id, since) {
     matched.push({ blob: blob, hash: h });
   }
 
-  const subject = 'חשבונית – ' + CONFIG.SENDER_NAME + ' – ' + msg.getSubject();
-  const body =
-    'חשבונית על שם אבי לאון (עוסק מורשה), הועברה אוטומטית.\n\n' +
-    'מאת: ' + msg.getFrom() + '\n' +
-    'תאריך: ' + fmt_(msg.getDate(), 'dd/MM/yyyy HH:mm') + '\n' +
-    'נושא מקורי: ' + msg.getSubject() + '\n';
-
   if (matched.length) {
-    sendInChunks_(subject, body, matched.map(x => x.blob));
-    rememberHashes_(matched.map(x => x.hash));
-    saveToMonthFolder_(matched.map(x => x.blob), msg.getDate());
-    return needsReview ? 'sent+review' : 'sent';
+    saveToMonthFolder_(matched.map(x => x.blob), msg.getDate(), senderName_(msg.getFrom()));
+    return needsReview ? 'saved+review' : 'saved';
   }
 
   // מייל בלי קובץ מצורף (קישור לחשבונית בגוף המייל) — מעביר את המייל עצמו
@@ -207,9 +171,8 @@ function processMessage_(id, since) {
     if (hasAny_(text, invoiceWords) && hasAny_(text, owner) && !hasAny_(stripOwnContacts_(text), exclude)) {
       if (!isTaxInvoiceMail_(msg.getSubject(), msg.getPlainBody())) return 'not_invoice';
       if (isOwnIssued_(text)) return 'not_mine';
-      msg.forward(recipient_(), { subject: subject, name: CONFIG.SENDER_NAME });
-      saveToMonthFolder_([emailAsPdf_(msg)], msg.getDate());
-      return 'sent';
+      saveToMonthFolder_([emailAsPdf_(msg)], msg.getDate(), senderName_(msg.getFrom()));
+      return 'saved';
     }
     return 'checked';
   }
@@ -268,25 +231,6 @@ function stripOwnContacts_(text) {
     .replace(/(https?:\/\/)?(www\.)?vibit\.co\.il\S*/gi, ' ');
 }
 
-/**
- * שומר חשבוניות שנשלחו מהמייל בתיקיית החודש (לפי תאריך המייל), ישר בתוך "הקבצים שנשלחו".
- * תיקיית חודש: קודם "MM-YYYY", אחר כך כל תיקייה תואמת. אם אין אף אחת, נוצרת "MM-YYYY".
- */
-function saveToMonthFolder_(blobs, date) {
-  if (CONFIG.TEST_MODE || !CONFIG.SAVE_EMAIL_INVOICES_TO_DRIVE) return;
-  const y = Number(fmt_(date, 'yyyy')), m = Number(fmt_(date, 'M'));
-  const preferred = ('0' + m).slice(-2) + '-' + y;
-  const folders = findMonthFolders_(y, m);
-  const monthFolder = folders.find(f => f.getName() === preferred) || folders[0] ||
-    DriveApp.getFolderById(CONFIG.ROOT_FOLDER_ID).createFolder(preferred);
-  const target = sentSubfolder_(monthFolder);
-  const today = fmt_(new Date(), 'yyyy-MM-dd');
-  const prefix = fmt_(date, 'yyyy-MM-dd') + '_';
-  blobs.forEach(b => {
-    const file = target.createFile(b.copyBlob().setName(prefix + b.getName()));
-    Drive.Files.update({ properties: { sentToAccountant: today, source: 'gmail' } }, file.getId());
-  });
-}
 
 /** המרת גוף מייל (חשבונית בקישור) ל-PDF לשמירה ב-Drive. */
 function emailAsPdf_(msg) {
@@ -321,61 +265,7 @@ function extractText_(blob) {
 
 /* ===================== חלק 2: שליחה יומית מ-Drive ===================== */
 
-function maybeDailySend_() {
-  const now = new Date();
-  if (Number(fmt_(now, 'H')) < CONFIG.DAILY_SEND_HOUR) return;
-  const props = PropertiesService.getScriptProperties();
-  const today = fmt_(now, 'yyyy-MM-dd');
-  if (props.getProperty('LAST_DAILY_SEND') === today) return;
-  dailySend_(now);
-  props.setProperty('LAST_DAILY_SEND', today);
-}
 
-function dailySend_(now) {
-  const today = fmt_(now, 'yyyy-MM-dd');
-  const hashes = loadHashes_();
-  const seen = {};
-  const toSend = [];   // {file, blob}
-  const linksOnly = []; // קבצים גדולים מדי לצירוף
-  let monthLabel = '';
-
-  monthsToCheck_(now, false).forEach(({ y, m }, idx) => {
-    if (idx === 0) monthLabel = ('0' + m).slice(-2) + '/' + y;
-    findMonthFolders_(y, m).forEach(folder => {
-      listFolderFiles_(folder.getId()).forEach(f => {
-        if (f.mimeType === 'application/vnd.google-apps.shortcut') return;
-        const alreadySent = f.properties && f.properties.sentToAccountant;
-        if (CONFIG.SEND_ONLY_NEW && alreadySent) return;
-        const key = f.md5Checksum || f.id;
-        if (seen[key]) { markFileSent_(f, today, folder); return; }  // אותו קובץ בשתי התיקיות
-        seen[key] = true;
-        if (CONFIG.SEND_ONLY_NEW && f.md5Checksum && hashes.indexOf(f.md5Checksum) !== -1) {
-          markFileSent_(f, today, folder);                            // כבר נשלח מהמייל
-          return;
-        }
-        if (isBlockedDriveFile_(f)) { moveToSkipped_(f, folder); return; }   // ויביט / חשבונית שלי / לא חשבונית מס
-        if (Number(f.size || 0) > CONFIG.MAX_EMAIL_BYTES) { linksOnly.push({ file: f, folder: folder }); return; }
-        toSend.push({ file: f, folder: folder, blob: fileBlob_(f) });
-      });
-    });
-  });
-
-  if (!toSend.length && !linksOnly.length) {
-    console.log('אין קבצים חדשים לשליחה.');
-    return;
-  }
-
-  const subject = 'חשבוניות – ' + CONFIG.SENDER_NAME + ' – ' + monthLabel + ' – ' + fmt_(now, 'dd/MM/yyyy');
-  let body = 'מצורפים ' + toSend.length + ' מסמכים מתיקיית החודש:\n\n' +
-    toSend.map((x, i) => (i + 1) + '. ' + x.file.name).join('\n') + '\n';
-  if (linksOnly.length) {
-    body += '\nקבצים גדולים (קישור בלבד):\n' + linksOnly.map(x => '• ' + x.file.name + ' – ' + x.file.webViewLink).join('\n') + '\n';
-  }
-
-  sendInChunks_(subject, body, toSend.map(x => x.blob));
-  toSend.concat(linksOnly).forEach(x => markFileSent_(x.file, today, x.folder));
-  rememberHashes_(toSend.map(x => x.file.md5Checksum).filter(Boolean));
-}
 
 function monthsToCheck_(now, alwaysPrev) {
   const y = Number(fmt_(now, 'yyyy'));
@@ -423,7 +313,7 @@ function listFolderFiles_(folderId) {
   do {
     const res = Drive.Files.list({
       q: "'" + folderId + "' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'",
-      fields: 'nextPageToken, files(id,name,mimeType,size,md5Checksum,properties,webViewLink)',
+      fields: 'nextPageToken, files(id,name,mimeType,size,md5Checksum,createdTime,properties)',
       pageSize: 200,
       pageToken: pageToken,
     });
@@ -441,28 +331,8 @@ function fileBlob_(f) {
   return file.getBlob().setName(f.name);
 }
 
-/** קובץ Drive (PDF/תמונה) של ויביט, חשבונית שהעוסק הוציא, או קובץ מהאפליקציה שאינו חשבונית מס → לא לשלוח. קובץ שלא נקרא — נשלח כרגיל. */
-function isBlockedDriveFile_(f) {
-  if (!/pdf|image\//i.test(String(f.mimeType))) return false;
-  const text = extractText_(DriveApp.getFileById(f.id).getBlob());
-  if (compact_(text).length < CONFIG.MIN_OCR_CHARS) return false;
-  // קובץ שהאפליקציה שמרה (שם שמתחיל בתאריך) חייב להיות חשבונית מס. סריקות והעלאות ידניות לא נבדקות בכלל הזה.
-  if (/^\d{4}-\d{2}-\d{2}_/.test(f.name) && !isTaxInvoiceDoc_(text)) return true;
-  return hasAny_(stripOwnContacts_(text), needles_(CONFIG.EXCLUDE_NAMES)) || isOwnIssued_(text);
-}
 
-function moveToSkipped_(f, monthFolder) {
-  const it = monthFolder.getFoldersByName(CONFIG.SKIPPED_SUBFOLDER_NAME);
-  const sub = it.hasNext() ? it.next() : monthFolder.createFolder(CONFIG.SKIPPED_SUBFOLDER_NAME);
-  DriveApp.getFileById(f.id).moveTo(sub);
-  console.log('נחסם (לא נשלח): ' + f.name);
-}
 
-/** מסמן כנשלח ומעביר לתת-תיקייה "הקבצים שנשלחו" בתוך תיקיית החודש. */
-function markFileSent_(f, date, monthFolder) {
-  Drive.Files.update({ properties: { sentToAccountant: date } }, f.id);
-  if (monthFolder) DriveApp.getFileById(f.id).moveTo(sentSubfolder_(monthFolder));
-}
 
 /** מוצא את "הקבצים שנשלחו" (גם אם יש רווחים בשם). אם יש כמה — מאחד לאחת. */
 function sentSubfolder_(monthFolder) {
@@ -482,11 +352,6 @@ function sentSubfolder_(monthFolder) {
   return keep;
 }
 
-/** חד-פעמי: איחוד תיקיות "הקבצים שנשלחו" כפולות בתיקיות החודש הנוכחי והקודם. */
-function fixSentFolders() {
-  monthsToCheck_(new Date(), true).forEach(({ y, m }) =>
-    findMonthFolders_(y, m).forEach(f => console.log(f.getName() + ' → ' + sentSubfolder_(f).getName())));
-}
 
 /* ============================== עזרים ============================== */
 
@@ -554,7 +419,7 @@ function rememberHashes_(list) {
 }
 
 function getLabelIds_() {
-  const wanted = [CONFIG.LABEL_CHECKED, CONFIG.LABEL_SENT, CONFIG.LABEL_NOT_MINE, CONFIG.LABEL_REVIEW, CONFIG.LABEL_NOT_INVOICE];
+  const wanted = [CONFIG.LABEL_CHECKED, CONFIG.LABEL_SENT, CONFIG.LABEL_NOT_MINE, CONFIG.LABEL_REVIEW, CONFIG.LABEL_NOT_INVOICE, CONFIG.LABEL_IN_SHEET, CONFIG.LABEL_INCOME];
   const existing = (Gmail.Users.Labels.list('me').labels || []);
   const map = {};
   wanted.forEach(name => {
@@ -581,87 +446,292 @@ function notifyError_(e) {
 
 /* ======================= שליחה ידנית של קבצים ======================= */
 
-/**
- * שולח עכשיו לרו"ח קבצי Drive לפי מזהה, ושם אותם ב"הקבצים שנשלחו" של תיקיית החודש.
- * קובץ שכבר בתיקיית החודש מועבר. קובץ ממקום אחר מועתק.
- */
-function sendFilesNow_(fileIds, monthFolderId) {
-  const monthFolder = DriveApp.getFolderById(monthFolderId);
-  const sent = sentSubfolder_(monthFolder);
-  const now = new Date();
-  const today = fmt_(now, 'yyyy-MM-dd');
-  const files = fileIds.map(id => DriveApp.getFileById(id));
-  const subject = 'חשבוניות – ' + CONFIG.SENDER_NAME + ' – ' + fmt_(now, 'MM/yyyy') + ' – ' + fmt_(now, 'dd/MM/yyyy');
-  const body = 'מצורפים ' + files.length + ' מסמכים:\n\n' + files.map((f, i) => (i + 1) + '. ' + f.getName()).join('\n') + '\n';
-  sendInChunks_(subject, body, files.map(f => f.getBlob()));
+/* ======================= גיליון הוצאות והכנסות ======================= */
 
-  const hashes = [];
-  files.forEach(f => {
-    const meta = Drive.Files.get(f.getId(), { fields: 'id,parents,md5Checksum' });
-    if (meta.md5Checksum) hashes.push(meta.md5Checksum);
-    Drive.Files.update({ properties: { sentToAccountant: today } }, f.getId());
-    if ((meta.parents || []).indexOf(monthFolderId) !== -1) {
-      f.moveTo(sent);
-    } else {
-      const copy = f.makeCopy(f.getName(), sent);
-      Drive.Files.update({ properties: { sentToAccountant: today } }, copy.getId());
-    }
+const SHEET = {
+  ID: '1b0ch14gkSNV1FK-BvK8a45emn1O82Sxa4l6RmcPntVo',
+  EXP: 'הוצאות', INC: 'הכנסות', SUM: 'סיכום',
+  TERMINAL: '204748',           // מסוף Cardcom של העוסק (21663 = ויביט, לא נקלט)
+  VAT: "'סיכום'!$B$4",
+  SKIPPED: 'לא נשלח - ויביט או חשבונית שלי',
+  DUPS: 'כפולים',
+};
+
+/** טריגר כל 10 דקות. שום דבר לא נשלח לרו"ח בלי סטטוס "לשלוח" בגיליון. */
+function tick() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) return;
+  const started = Date.now();
+  try {
+    [() => sendApproved_(), () => scanInvoices_(started), () => syncFolder_(started), () => importIncome_(), () => dailySummary_()]
+      .forEach(step => { try { step(); } catch (e) { console.error(e && e.stack || e); notifyError_(e); } });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function readTab_(tab, lastCol) {
+  return Sheets.Spreadsheets.Values.get(SHEET.ID, "'" + tab + "'!A2:" + lastCol,
+    { valueRenderOption: 'UNFORMATTED_VALUE', dateTimeRenderOption: 'FORMATTED_STRING' }).values || [];
+}
+
+function writeAt_(a1, values) {
+  Sheets.Spreadsheets.Values.update({ values: values }, SHEET.ID, a1, { valueInputOption: 'USER_ENTERED' });
+}
+
+/** טקסט חופשי לתא: גרש מוביל, כדי שטקסט ממסמך לא יהפוך לנוסחה או למספר. */
+function txt_(s) { return s ? "'" + String(s) : ''; }
+
+/** שומר חשבונית מהמייל בתיקיית החודש. היא נכנסת לגיליון ב-syncFolder_ וממתינה לאישור. */
+function saveToMonthFolder_(blobs, date, supplier) {
+  const y = Number(fmt_(date, 'yyyy')), m = Number(fmt_(date, 'M'));
+  const preferred = ('0' + m).slice(-2) + '-' + y;
+  const folders = findMonthFolders_(y, m);
+  const folder = folders.find(f => f.getName() === preferred) || folders[0] ||
+    DriveApp.getFolderById(CONFIG.ROOT_FOLDER_ID).createFolder(preferred);
+  blobs.forEach(b => {
+    const file = folder.createFile(b.copyBlob().setName(fmt_(date, 'yyyy-MM-dd') + '_' + b.getName()));
+    Drive.Files.update({ properties: { source: 'gmail', supplier: String(supplier || '').slice(0, 40) } }, file.getId());
   });
-  rememberHashes_(hashes);
-  console.log('נשלחו ' + files.length + ' קבצים ל-' + recipient_());
 }
 
-/** חד-פעמי 14/12/2026: 2 מסמכי DigitalOcean + משתלת על הדרך. השליחה היומית של היום מבוטלת. */
-function sendSelectedNow() {
-  sendFilesNow_([
-    '1ALw-MfbhwENTAOdMY60YEUbeXRXfflWc', // DigitalOcean Invoice 2026 Nov
-    '1NZq5JndIkS7uDOXhh5YCl5b8zBpT_bU-', // DigitalOcean Payment Receipt 01/12/2026
-    '1Cz6nMWAG40ewesN34FFvlYMtdUFxtey1', // משתלת על הדרך – חשבונית מס קבלה 3208959
-  ], '1ZGTGCJXlsJlixIXwcFKrH6-gaEkau8XR'); // 12-2026
-  PropertiesService.getScriptProperties().setProperty('LAST_DAILY_SEND', fmt_(new Date(), 'yyyy-MM-dd'));
+function senderName_(from) {
+  const n = String(from).replace(/<[^>]*>/, '').replace(/"/g, '').trim();
+  return n || String(from).replace(/[<>]/g, '');
 }
 
-/** מסמן קובץ כ"נשלח" ומעביר ל"הקבצים שנשלחו" בלי לשלוח מייל (למשל כשנשלח ידנית / לא רלוונטי). */
-function markAsSentWithoutEmail_(fileId, monthFolderId) {
-  markFileSent_({ id: fileId }, fmt_(new Date(), 'yyyy-MM-dd'), DriveApp.getFolderById(monthFolderId));
+function moveToSub_(f, monthFolder, name) {
+  const it = monthFolder.getFoldersByName(name);
+  DriveApp.getFileById(f.id).moveTo(it.hasNext() ? it.next() : monthFolder.createFolder(name));
+  console.log(name + ': ' + f.name);
 }
 
-/** חד-פעמי 14/12/2026: ספייס איט מדיה (על שם ויביט, נשלח ידנית) — לא לשלוח. */
-function skipSpaceIt() {
-  markAsSentWithoutEmail_('1b94cvwiuLLjVZkT8ZndRFGGj8qmWVQQj', '1WZWP10nobAViBKSUJua3Q8P1_EX1wu5-'); // 2026-12
-  console.log('ספייס איט הועבר ל"הקבצים שנשלחו" בלי שליחה');
+/** מסמך של ויביט, חשבונית שהעוסק הוציא, או קובץ מהאפליקציה שאינו חשבונית מס. */
+function isBlocked_(f, text) {
+  if (compact_(text).length < CONFIG.MIN_OCR_CHARS) return false;
+  const fromMail = f.properties && f.properties.source === 'gmail';
+  if (!fromMail && /^\d{4}-\d{2}-\d{2}_/.test(f.name) && !isTaxInvoiceDoc_(text)) return true;
+  return hasAny_(stripOwnContacts_(text), needles_(CONFIG.EXCLUDE_NAMES)) || isOwnIssued_(text);
 }
 
-/** בדיקה: מריץ OCR על קובץ Drive ומדפיס מה נקרא. */
-function debugOcr() {
-  const blob = DriveApp.getFileById('15Q06J12-8ZLINx2jdjLqJOJfe6Rq7CYk').getBlob();
-  const t = extractText_(blob);
-  console.log('אורך: ' + compact_(t).length + ' | ויביט? ' + hasAny_(stripOwnContacts_(t), needles_(CONFIG.EXCLUDE_NAMES)));
-  console.log(t.slice(0, 400));
-}
-
-/** מסמן כנקראו את כל המיילים שכבר נשלחו לרו"ח (תווית osek-sent-to-accountant). */
-function markSentAsRead() {
-  const ids = (Gmail.Users.Messages.list('me', { q: 'label:' + CONFIG.LABEL_SENT + ' is:unread', maxResults: 100 }).messages || []).map(m => m.id);
-  if (ids.length) Gmail.Users.Messages.batchModify({ ids: ids, removeLabelIds: ['UNREAD'] }, 'me');
-  console.log('סומנו כנקראו: ' + ids.length);
-}
-
-/** בדיקה: OCR על החשבונית 5002 מהמייל של תמורה — אמור להיות "שלי". */
-function debugOwn() {
-  const att = GmailApp.getMessageById('1a29e1fd88a0ecee').getAttachments()[0];
-  const t = extractText_(att.copyBlob());
-  console.log('אורך: ' + compact_(t).length + ' | שלי? ' + isOwnIssued_(t));
-  const mn = DriveApp.getFileById('1oM6eYC2wkwZxuRnpRDTYnmM2f6IroHfv').getBlob(); // MyNames — חשבונית ספק
-  console.log('MyNames שלי? ' + isOwnIssued_(extractText_(mn)));
-}
-
-/** בדיקה: מריץ את כלל "חשבונית מס בלבד" על כל הקבצים ב"הקבצים שנשלחו" של החודש. לא שולח ולא מזיז. */
-function debugTaxInvoiceRule() {
+/** כל קובץ חדש בתיקיית החודש → שורה "ממתין" בגיליון ההוצאות. */
+function syncFolder_(started) {
   const now = new Date();
-  findMonthFolders_(Number(fmt_(now, 'yyyy')), Number(fmt_(now, 'M'))).forEach(m =>
-    listFolderFiles_(sentSubfolder_(m).getId()).forEach(f => {
-      const t = extractText_(DriveApp.getFileById(f.id).getBlob());
-      console.log((isTaxInvoiceDoc_(t) ? 'חשבונית  ' : 'לא-חשבונית') + ' | ' + f.name + ' | ' + compact_(t).length);
-    }));
+  const rows = readTab_(SHEET.EXP, 'P');
+  const ids = new Set(rows.map(r => String(r[14] || '')));
+  const hashes = new Set(loadHashes_().concat(rows.map(r => String(r[15] || ''))));
+  let next = rows.length + 2;
+  monthsToCheck_(now, false).forEach(({ y, m }) => findMonthFolders_(y, m).forEach(folder => {
+    listFolderFiles_(folder.getId()).forEach(f => {
+      if (ids.has(f.id) || f.mimeType === 'application/vnd.google-apps.shortcut') return;
+      if (Date.now() - started > CONFIG.MAX_RUNTIME_MS) return;
+      if (f.md5Checksum && hashes.has(f.md5Checksum)) { moveToSub_(f, folder, SHEET.DUPS); return; }
+      const readable = /pdf|image\//i.test(String(f.mimeType));
+      const text = readable ? extractText_(DriveApp.getFileById(f.id).getBlob()) : '';
+      if (isBlocked_(f, text)) { moveToSub_(f, folder, SHEET.SKIPPED); return; }
+      const x = parseInvoice_(text, new Date(f.createdTime), f);
+      const same = x.number && rows.some(r => String(r[3]) === x.number && Number(r[4]) === x.total);
+      if (same) x.notes.push('ייתכן כפילות: מספר וסכום זהים לשורה קיימת');
+      writeAt_("'" + SHEET.EXP + "'!A" + next, [expenseRow_(x, next, f)]);
+      rows.push([x.date, x.supplier, '', x.number, x.total]);
+      ids.add(f.id);
+      if (f.md5Checksum) hashes.add(f.md5Checksum);
+      next++;
+    });
+  }));
 }
+
+function expenseRow_(x, r, f) {
+  const ils = x.currency === 'ILS';
+  const vat = !ils ? 0 : x.vat != null ? x.vat : x.total != null ? '=ROUND(E' + r + '*' + SHEET.VAT + '/(1+' + SHEET.VAT + '),2)' : '';
+  return [x.date, txt_(x.supplier), '', txt_(x.number), x.total == null ? '' : x.total, x.currency,
+    ils ? 1 : '=INDEX(GOOGLEFINANCE("CURRENCY:' + x.currency + 'ILS","price",A' + r + '-1),2,2)',
+    vat, '=ROUND(E' + r + '*G' + r + ',2)', '=I' + r + '-H' + r, 'ממתין', '', txt_(x.notes.join('. ')),
+    '=HYPERLINK("https://drive.google.com/file/d/"&O' + r + '&"/view","פתח")', f.id, txt_(f.md5Checksum)];
+}
+
+/** PDF עברי יוצא לפעמים הפוך. אם כן, הופך כל שורה ומשאיר מספרים ולועזית כמו שהם. */
+function logicalText_(text) {
+  const t = String(text || '').replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '');
+  const count = re => (t.match(re) || []).length;
+  if (count(/תינובשח|הלבק|םולשת|ךיראת|מ"עמ|כ"הס/g) <= count(/חשבונית|קבלה|תשלום|תאריך|מע"מ|סה"כ/g)) return t;
+  return t.split('\n').map(l => l.split('').reverse().join('')
+    .replace(/[0-9A-Za-z][0-9A-Za-z.,:\/@_\-]*[0-9A-Za-z]/g, s => s.split('').reverse().join(''))).join('\n');
+}
+
+function parseInvoice_(raw, created, f) {
+  const t = logicalText_(raw), flat = t.replace(/\s+/g, ' '), notes = [];
+  const out = { notes: notes, vat: null, total: null, number: '' };
+
+  // מטבע
+  out.currency = /₪|ש["״']?ח|שקל|ILS|NIS|חשבונית/.test(flat) ? 'ILS' : /€|EUR/.test(flat) ? 'EUR' : /\$|USD/.test(flat) ? 'USD' : 'ILS';
+
+  // סכום ומע"מ: הסכום הגדול ביותר שמופיע איתו גם המע"מ התואם שלו
+  const nums = (flat.match(/(?<![\d.,\/])\d[\d,]*\.\d{1,2}(?![\d.\/])/g) || []).map(s => Number(s.replace(/,/g, ''))).filter(n => n > 0);
+  if (out.currency === 'ILS') {
+    const sorted = nums.slice().sort((a, b) => b - a);
+    for (const n of sorted) {
+      const v = nums.find(k => k < n && Math.abs(k - n * 18 / 118) <= 0.02);
+      if (v) { out.total = n; out.vat = v; break; }
+    }
+  }
+  if (out.total == null) {
+    const N = '[^\\d]{0,20}(\\d[\\d,]*\\.\\d{1,2})(?![\\d./])';
+    for (const label of ['סכום התשלום', 'סה"כ לתשלום', 'סכום כולל מע"מ', 'total due', 'amount due', 'grand total', 'סה"כ', 'total']) {
+      const hits = (flat.match(new RegExp(label + N, 'gi')) || []).map(s => Number(s.match(/(\d[\d,]*\.\d{1,2})$/)[1].replace(/,/g, '')));
+      if (hits.length) { out.total = Math.max.apply(null, hits); break; }
+    }
+    if (out.total == null) notes.push('להשלים סכום ומע"מ, לא נקראו מהמסמך');
+    else if (out.currency === 'ILS') notes.push('המע"מ מחושב מהסה"כ, לא נקרא מהמסמך');
+  }
+  if (out.currency !== 'ILS') notes.push('שער משוער לפי תאריך החשבונית');
+
+  // מספר חשבונית
+  const D = '(?<![\\d/.,])(\\d{3,}|\\d+/\\d+/\\d+)(?![\\d/.]*\\d)';
+  const he = '(?:חשבונית[\\s\\-–/]{1,3}מס|מס[\\s\\-–/]{1,3}חשבונית)(?![א-ת])';
+  const m = flat.match(new RegExp(he + '[^\\d.]{0,30}' + D)) || flat.match(new RegExp(D + '[^\\d.]{0,30}' + he)) ||
+    flat.match(/\binvoice\s*(?:no\.?|number|num\.?|id|#)?\s*[:#]?\s*((?=[a-z0-9-]*\d{3})[a-z0-9-]{4,})(?![\/.]\d)/i) ||
+    f.name.match(/חשבונית מס[^\d]*(\d{3,})/) || f.name.match(/-\s(\d{4,})\.pdf$/);
+  if (m) out.number = m[1];
+
+  // תאריך: המאוחר ביותר שאינו אחרי קליטת הקובץ, עד 120 יום אחורה
+  const max = created.getTime() + 864e5, min = created.getTime() - 120 * 864e5;
+  const dates = (flat.match(/(?<!\d)\d{1,2}[.\/-]\d{1,2}[.\/-](?:20)?\d{2}(?!\d)/g) || []).map(s => {
+    const p = s.split(/[.\/-]/).map(Number);
+    return p[1] <= 12 && p[0] <= 31 ? Date.UTC(p[2] < 100 ? 2000 + p[2] : p[2], p[1] - 1, p[0]) : 0;
+  }).concat((flat.match(/\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* \d{1,2}, 20\d{2}\b/g) || []).map(s => Date.parse(s + ' UTC')))
+    .filter(d => d >= min && d <= max);
+  out.date = dates.length ? new Date(Math.max.apply(null, dates)).toISOString().slice(0, 10) : fmt_(created, 'yyyy-MM-dd');
+
+  // ספק
+  const app = f.name.match(/^\d{4}-\d{2}-\d{2}_(.+?)(?:_[\d.]+)?\.\w+$/);
+  const line = t.split('\n').map(s => s.trim()).find(s => (s.match(/[א-תA-Za-z]/g) || []).length >= 4 && !/^page|חשבונית|תאריך|מקור/i.test(s));
+  out.supplier = (f.properties && f.properties.supplier) || (app && !(f.properties && f.properties.source) && app[1]) || (line || '').slice(0, 60) || 'לא זוהה';
+
+  if (raw && !new RegExp(he).test(flat) && !/\binvoice\b/i.test(flat) && !(f.properties && f.properties.source === 'gmail')) notes.push('לא זוהתה "חשבונית מס" במסמך, לבדוק');
+  return out;
+}
+
+/** שולח לרו"ח רק שורות בסטטוס "לשלוח", ומסמן "נשלח". */
+function sendApproved_() {
+  const rows = readTab_(SHEET.EXP, 'P');
+  const now = new Date(), today = fmt_(now, 'yyyy-MM-dd');
+  const batch = [];
+  rows.forEach((r, i) => {
+    if (r[10] !== 'לשלוח') return;
+    const row = i + 2;
+    if (!r[14]) { writeAt_("'" + SHEET.EXP + "'!K" + row, [['ממתין', '', txt_('אין קובץ לשליחה, להעלות לתיקיית החודש')]]); return; }
+    const meta = Drive.Files.get(String(r[14]), { fields: 'id,name,mimeType,size,md5Checksum,parents,properties' });
+    if (meta.properties && meta.properties.sentToAccountant) { // כבר יצא: רק לסמן, לא לשלוח שוב
+      writeAt_("'" + SHEET.EXP + "'!K" + row, [['נשלח', meta.properties.sentToAccountant]]);
+      return;
+    }
+    batch.push({ row: row, r: r, f: meta });
+  });
+  if (!batch.length) return;
+  const subject = 'חשבוניות – ' + CONFIG.SENDER_NAME + ' – ' + fmt_(now, 'dd/MM/yyyy');
+  const body = 'מצורפות ' + batch.length + ' חשבוניות:\n\n' +
+    batch.map((x, i) => (i + 1) + '. ' + [x.r[0], x.r[1], x.r[3], x.r[4] ? x.r[4] + ' ' + x.r[5] : ''].filter(Boolean).join(' | ')).join('\n') + '\n';
+  sendInChunks_(subject, body, batch.map(x => fileBlob_(x.f)));
+  batch.forEach(x => Drive.Files.update({ properties: { sentToAccountant: today } }, x.f.id)); // קודם סימון, נגד שליחה כפולה
+  batch.forEach(x => writeAt_("'" + SHEET.EXP + "'!K" + x.row, [['נשלח', today]]));
+  rememberHashes_(batch.map(x => x.f.md5Checksum).filter(Boolean));
+  batch.forEach(x => {
+    const parent = x.f.parents && x.f.parents[0] && DriveApp.getFolderById(x.f.parents[0]);
+    if (parent && parent.getName().trim() !== CONFIG.SENT_SUBFOLDER_NAME) DriveApp.getFileById(x.f.id).moveTo(sentSubfolder_(parent));
+  });
+}
+
+/** מפרק את דוח העסקאות היומי של Cardcom. */
+function parseCardcom_(html) {
+  const clean = s => s.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
+  const text = clean(html);
+  const term = (text.match(/מספר מסוף:\s*(\d+)/) || [])[1];
+  const d = text.match(/מתאריך:\s*(\d{2})\/(\d{2})\/(\d{4})/);
+  const total = (text.match(/שקל:\s*(-?[\d,]+\.\d+)/) || [])[1];
+  const rows = [];
+  html.split(/<h2>/).slice(1).forEach(sec => {
+    const standing = /^\s*הוראות קבע/.test(sec);
+    sec.split('</tr>').forEach(tr => {
+      const c = (tr.match(/<td[^>]*>[\s\S]*?<\/td>/g) || []).map(clean);
+      if (c.length < 7 || !/^\d+$/.test(c[0])) return;
+      const refund = /זיכוי/.test(c[2]);
+      rows.push({ id: c[0], amount: Number(c[1].replace(/,/g, '')) * (refund ? -1 : 1), currency: c[2], customer: c[6] || c[3], type: refund ? 'זיכוי' : standing ? 'הוראת קבע' : 'אשראי' });
+    });
+  });
+  return { terminal: term, date: d ? d[3] + '-' + d[2] + '-' + d[1] : null, total: total ? Number(total.replace(/,/g, '')) : 0, rows: rows };
+}
+
+/** הכנסות: דוח העסקאות היומי של מסוף העוסק (גם אם המייל כבר באשפה). */
+function importIncome_() {
+  const label = getLabelIds_()[CONFIG.LABEL_INCOME];
+  const res = Gmail.Users.Messages.list('me', {
+    q: 'from:report@secure.cardcom.co.il subject:"דוח עסקאות" newer_than:6d -label:' + CONFIG.LABEL_INCOME, includeSpamTrash: true, maxResults: 20,
+  });
+  const msgs = (res.messages || []).reverse();
+  if (!msgs.length) return;
+  const have = readTab_(SHEET.INC, 'I');
+  const ids = new Set(have.map(r => String(r[3] || '')));
+  let next = have.length + 2;
+  msgs.forEach(({ id }) => {
+    const p = parseCardcom_(GmailApp.getMessageById(id).getBody());
+    if (p.terminal === SHEET.TERMINAL) {
+      const sum = p.rows.reduce((a, r) => a + r.amount, 0);
+      if (Math.abs(sum - p.total) > 0.01) throw new Error('דוח Cardcom ' + p.date + ': סכום השורות ' + sum.toFixed(2) + ' שונה מהסה"כ ' + p.total);
+      const add = p.rows.filter(r => !ids.has(r.id)).map((r, i) => {
+        const n = next + i;
+        return [p.date, txt_(r.customer), r.type, txt_(r.id), r.amount, '=ROUND(E' + n + '/(1+' + SHEET.VAT + '),2)', '=E' + n + '-F' + n, 'Cardcom', r.customer ? '' : 'שם הלקוח לא מופיע בדוח'];
+      });
+      if (add.length) { writeAt_("'" + SHEET.INC + "'!A" + next, add); next += add.length; p.rows.forEach(r => ids.add(r.id)); }
+    }
+    Gmail.Users.Messages.modify({ addLabelIds: [label] }, 'me', id);
+  });
+}
+
+/** סיכום יומי לאבי אחרי 18:00 (לא לרו"ח). */
+function dailySummary_() {
+  const now = new Date(), today = fmt_(now, 'yyyy-MM-dd');
+  const props = PropertiesService.getScriptProperties();
+  if (Number(fmt_(now, 'HHmm')) < CONFIG.DAILY_SEND_HOUR * 100 + 5 || props.getProperty('LAST_SUMMARY') === today) return;
+  sendSummary_(now);
+  props.setProperty('LAST_SUMMARY', today);
+}
+
+function sendSummary_(now) {
+  const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const ils = n => Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' ₪';
+  const table = (head, rows) => '<table dir="rtl" style="border-collapse:collapse;font-size:14px"><tr>' +
+    head.map(h => '<th style="border:1px solid #ccc;padding:5px 9px;background:#1f3864;color:#fff">' + esc(h) + '</th>').join('') + '</tr>' +
+    rows.map(r => '<tr>' + r.map(c => '<td style="border:1px solid #ccc;padding:5px 9px">' + esc(c) + '</td>').join('') + '</tr>').join('') + '</table>';
+  const d = x => fmt_(x, 'dd/MM/yyyy');
+  const exp = readTab_(SHEET.EXP, 'P'), inc = readTab_(SHEET.INC, 'I');
+  const pending = exp.filter(r => r[10] === 'ממתין');
+  const sent = exp.filter(r => r[10] === 'נשלח' && r[11] === d(now));
+  const yesterday = d(new Date(now.getTime() - 864e5));
+  const recent = inc.filter(r => r[0] === yesterday || r[0] === d(now));
+  const month = (Sheets.Spreadsheets.Values.get(SHEET.ID, "'" + SHEET.SUM + "'!A7:J19").values || []).find(r => r[0] === fmt_(now, 'MM/yyyy'));
+
+  let z = 'דוח Z של היום עוד לא הגיע';
+  const zm = Gmail.Users.Messages.list('me', { q: 'from:report@out.cardcom.co.il subject:"דוח Z" "' + SHEET.TERMINAL + '" newer_than:1d', includeSpamTrash: true, maxResults: 3 }).messages || [];
+  zm.map(m => GmailApp.getMessageById(m.id)).filter(m => d(m.getDate()) === d(now)).slice(0, 1).forEach(m => {
+    const s = m.getPlainBody().replace(/\s+/g, ' ');
+    const a = s.match(/חיובים ([\d,.]+)/), b = s.match(/זיכויים ([\d,.]+)/);
+    if (a) z = 'חיובים ' + a[1] + ' ₪, זיכויים ' + (b ? b[1] : '0.00') + ' ₪ (דוח Z של 18:00, לא כולל הוראות קבע)';
+  });
+
+  const url = 'https://docs.google.com/spreadsheets/d/' + SHEET.ID + '/edit';
+  const html = '<div dir="rtl" style="font-family:Arial,sans-serif;font-size:15px;text-align:right">' +
+    '<h3>ממתינות לאישור שלך: ' + pending.length + (pending.length ? ', ' + ils(pending.reduce((a, r) => a + Number(r[8] || 0), 0)) : '') + '</h3>' +
+    (pending.length ? table(['תאריך', 'ספק', 'מס\' חשבונית', 'סה"כ', 'הערה'], pending.map(r => [r[0], r[1], r[3], ils(r[8]), r[12]])) : '<p>אין חשבוניות חדשות.</p>') +
+    '<p><a href="' + url + '#gid=101">פתיחת גיליון ההוצאות</a>. כדי לשלוח לרו"ח, לשנות סטטוס ל"לשלוח".</p>' +
+    (sent.length ? '<h3>נשלחו היום לרו"ח: ' + sent.length + '</h3>' + table(['ספק', 'מס\' חשבונית', 'סה"כ'], sent.map(r => [r[1], r[3], ils(r[8])])) : '') +
+    '<h3>הכנסות מאתמול</h3>' + (recent.length ? table(['תאריך', 'לקוח', 'סוג', 'סכום'], recent.map(r => [r[0], r[1], r[2], ils(r[4])])) : '<p>אין.</p>') +
+    '<p>היום ב-Cardcom: ' + esc(z) + '</p>' +
+    (month ? '<h3>מצטבר ' + esc(month[0]) + '</h3>' + table(['הכנסות כולל מע"מ', 'הוצאות כולל מע"מ', 'הפרש לפני מע"מ', 'מע"מ משוער'], [[month[1], month[4], month[7], month[8]]]) : '') + '</div>';
+  MailApp.sendEmail({ to: Session.getEffectiveUser().getEmail(), name: 'סיכום יומי - העוסק', subject: 'סיכום יומי ' + d(now) + ': ' + pending.length + ' חשבוניות ממתינות לאישור', htmlBody: html });
+}
+
+/** ידני: שולח לך עכשיו את הסיכום היומי. */
+function testSummaryNow() { sendSummary_(new Date()); }
+/** ידני: מריץ סנכרון קבצים והכנסות, בלי לשלוח לרו"ח. */
+function testSyncNow() { syncFolder_(Date.now()); importIncome_(); console.log('סנכרון הסתיים'); }
