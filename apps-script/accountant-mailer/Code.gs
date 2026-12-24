@@ -21,6 +21,7 @@ const CONFIG = {
   DAILY_SEND_HOUR: 18,          // 18:00–18:10 (הטריגר רץ כל 10 דק')
   SEND_ONLY_NEW: true,          // true = רק קבצים שעוד לא נשלחו. false = כל התיקייה כל יום
   SENT_SUBFOLDER_NAME: 'הקבצים שנשלחו', // אחרי שליחה הקובץ עובר לכאן (בתוך תיקיית החודש)
+  SKIPPED_SUBFOLDER_NAME: 'לא נשלח - ויביט או חשבונית שלי', // קבצים בתיקיית החודש שנחסמו בשליחה היומית
   PREV_MONTH_GRACE_DAYS: 5,     // בימים 1–5 בחודש בודק גם את תיקיית החודש הקודם (קבצים שנוספו אחרי 18:00 ביום האחרון)
   MAX_EMAIL_BYTES: 20 * 1024 * 1024, // פיצול למספר מיילים מעל ~20MB
 
@@ -46,6 +47,7 @@ const CONFIG = {
   LABEL_SENT: 'osek-sent-to-accountant',
   LABEL_NOT_MINE: 'osek-not-mine',
   LABEL_REVIEW: 'osek-needs-review',
+  LABEL_NOT_INVOICE: 'osek-not-invoice', // מזכיר חשבונית/קבלה אבל אינו חשבונית מס → לא נשלח
 
   // --- בדיקות ---
   TEST_MODE: false,             // true = הכל נשלח אליך במקום לרו"ח
@@ -137,6 +139,7 @@ function scanInvoices_(started) {
       if (CONFIG.MARK_SENT_AS_READ) remove.push('UNREAD');
     }
     if (result.indexOf('not_mine') !== -1) add.push(labels[CONFIG.LABEL_NOT_MINE]);
+    if (result.indexOf('not_invoice') !== -1) add.push(labels[CONFIG.LABEL_NOT_INVOICE]);
     if (result.indexOf('review') !== -1) add.push(labels[CONFIG.LABEL_REVIEW]);
     Gmail.Users.Messages.modify({ addLabelIds: add, removeLabelIds: remove }, 'me', id);
   }
@@ -166,6 +169,7 @@ function processMessage_(id, since) {
   let sawInvoice = false;
   let needsReview = false;
   let ownDoc = false;
+  let notInvoice = false;
 
   for (const att of atts) {
     const blob = att.copyBlob();
@@ -173,6 +177,7 @@ function processMessage_(id, since) {
     if (compact_(text).length < CONFIG.MIN_OCR_CHARS) { needsReview = true; continue; } // לא נקרא → לא שולח
     const haystack = msg.getSubject() + '\n' + att.getName() + '\n' + text;
     if (!hasAny_(haystack, invoiceWords)) continue;
+    if (!isTaxInvoiceDoc_(text)) { notInvoice = true; continue; } // רק חשבונית מס / חשבונית מס קבלה
     sawInvoice = true;
     if (hasAny_(stripOwnContacts_(text), exclude)) continue; // ויביט (שם/ח.פ.) → לא נשלח
     if (isOwnIssued_(text)) { ownDoc = true; continue; }     // חשבונית שאני הוצאתי ללקוח → לא נשלח
@@ -200,6 +205,8 @@ function processMessage_(id, since) {
   if (atts.length === 0) {
     const text = msg.getSubject() + '\n' + msg.getPlainBody();
     if (hasAny_(text, invoiceWords) && hasAny_(text, owner) && !hasAny_(stripOwnContacts_(text), exclude)) {
+      if (!isTaxInvoiceMail_(msg.getSubject(), msg.getPlainBody())) return 'not_invoice';
+      if (isOwnIssued_(text)) return 'not_mine';
       msg.forward(recipient_(), { subject: subject, name: CONFIG.SENDER_NAME });
       saveToMonthFolder_([emailAsPdf_(msg)], msg.getDate());
       return 'sent';
@@ -208,7 +215,32 @@ function processMessage_(id, since) {
   }
 
   if (needsReview) return 'review';
-  return (sawInvoice || ownDoc) ? 'not_mine' : 'checked';
+  if (sawInvoice || ownDoc) return 'not_mine';
+  return notInvoice ? 'not_invoice' : 'checked';
+}
+
+/**
+ * האם המסמך עצמו הוא חשבונית מס / חשבונית מס קבלה (או Invoice מספק חו"ל), ולא רק מזכיר חשבונית.
+ * דורש: כותרת "חשבונית מס" (בכל סדר מילים / כיוון קריאה) צמודה למספר מסמך, וגם שורת סה"כ.
+ * קבלה בלבד, הזמנה, דוח, תקנון והתכתבות — לא עוברים.
+ */
+function isTaxInvoiceDoc_(text) {
+  const t = String(text || '').replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').replace(/\s+/g, ' ');
+  if (!/סה["״”'׳]*\s?כ|כ["״”'׳]*\s?הס|כ["״”'׳]*\s?סה|סך הכל|לכה ךס|total|amount/i.test(t)) return false;
+  const L = '(?<![א-ת])', R = '(?![א-ת])', S = '[\\s\\-–/]{1,3}';
+  const he = L + '(?:חשבונית' + S + 'מס|מס' + S + 'חשבונית|סמ' + S + 'תינובשח|תינובשח' + S + 'סמ)' + R;
+  const num = '(?<![\\d/.,])\\d{3,}(?![\\d/.,]*[/.,]\\d)';
+  const gap = '[^\\d.]{0,30}';
+  if (new RegExp(he + gap + num).test(t) || new RegExp(num + gap + he).test(t)) return true;
+  return /\binvoice\s*(?:no\.?|number|num\.?|id|#)?\s*[:#]?\s*(?=[a-z0-9-]*\d{3})[a-z0-9-]{4,}(?![\/.]\d)/i.test(t);
+}
+
+/** מייל בלי קובץ: רק מייל שהוא עצמו הודעת חשבונית (הנושא), לא תשובה/העברה בשרשור. */
+function isTaxInvoiceMail_(subject, body) {
+  const s = String(subject || '').trim();
+  if (/^(re|fw|fwd|השב|הועבר|תגובה)\s*:/i.test(s)) return false;
+  if (/(?<![א-ת])חשבונית[\s\-–/]{1,3}מס(?![א-ת])/.test(s)) return true;
+  return /\binvoice\b/i.test(s) && isTaxInvoiceDoc_(s + '\n' + body);
 }
 
 /** האם המסמך הונפק על ידי העוסק עצמו: "בית תוכנה" צמוד (עד 40 תווים) למספר העוסק, בכל כיוון קריאה. */
@@ -321,6 +353,7 @@ function dailySend_(now) {
           markFileSent_(f, today, folder);                            // כבר נשלח מהמייל
           return;
         }
+        if (isBlockedDriveFile_(f)) { moveToSkipped_(f, folder); return; }   // ויביט / חשבונית שלי / לא חשבונית מס
         if (Number(f.size || 0) > CONFIG.MAX_EMAIL_BYTES) { linksOnly.push({ file: f, folder: folder }); return; }
         toSend.push({ file: f, folder: folder, blob: fileBlob_(f) });
       });
@@ -406,6 +439,23 @@ function fileBlob_(f) {
     return file.getAs(MimeType.PDF).setName(f.name + '.pdf'); // Docs/Sheets → PDF
   }
   return file.getBlob().setName(f.name);
+}
+
+/** קובץ Drive (PDF/תמונה) של ויביט, חשבונית שהעוסק הוציא, או קובץ מהאפליקציה שאינו חשבונית מס → לא לשלוח. קובץ שלא נקרא — נשלח כרגיל. */
+function isBlockedDriveFile_(f) {
+  if (!/pdf|image\//i.test(String(f.mimeType))) return false;
+  const text = extractText_(DriveApp.getFileById(f.id).getBlob());
+  if (compact_(text).length < CONFIG.MIN_OCR_CHARS) return false;
+  // קובץ שהאפליקציה שמרה (שם שמתחיל בתאריך) חייב להיות חשבונית מס. סריקות והעלאות ידניות לא נבדקות בכלל הזה.
+  if (/^\d{4}-\d{2}-\d{2}_/.test(f.name) && !isTaxInvoiceDoc_(text)) return true;
+  return hasAny_(stripOwnContacts_(text), needles_(CONFIG.EXCLUDE_NAMES)) || isOwnIssued_(text);
+}
+
+function moveToSkipped_(f, monthFolder) {
+  const it = monthFolder.getFoldersByName(CONFIG.SKIPPED_SUBFOLDER_NAME);
+  const sub = it.hasNext() ? it.next() : monthFolder.createFolder(CONFIG.SKIPPED_SUBFOLDER_NAME);
+  DriveApp.getFileById(f.id).moveTo(sub);
+  console.log('נחסם (לא נשלח): ' + f.name);
 }
 
 /** מסמן כנשלח ומעביר לתת-תיקייה "הקבצים שנשלחו" בתוך תיקיית החודש. */
@@ -504,7 +554,7 @@ function rememberHashes_(list) {
 }
 
 function getLabelIds_() {
-  const wanted = [CONFIG.LABEL_CHECKED, CONFIG.LABEL_SENT, CONFIG.LABEL_NOT_MINE, CONFIG.LABEL_REVIEW];
+  const wanted = [CONFIG.LABEL_CHECKED, CONFIG.LABEL_SENT, CONFIG.LABEL_NOT_MINE, CONFIG.LABEL_REVIEW, CONFIG.LABEL_NOT_INVOICE];
   const existing = (Gmail.Users.Labels.list('me').labels || []);
   const map = {};
   wanted.forEach(name => {
@@ -604,4 +654,14 @@ function debugOwn() {
   console.log('אורך: ' + compact_(t).length + ' | שלי? ' + isOwnIssued_(t));
   const mn = DriveApp.getFileById('1oM6eYC2wkwZxuRnpRDTYnmM2f6IroHfv').getBlob(); // MyNames — חשבונית ספק
   console.log('MyNames שלי? ' + isOwnIssued_(extractText_(mn)));
+}
+
+/** בדיקה: מריץ את כלל "חשבונית מס בלבד" על כל הקבצים ב"הקבצים שנשלחו" של החודש. לא שולח ולא מזיז. */
+function debugTaxInvoiceRule() {
+  const now = new Date();
+  findMonthFolders_(Number(fmt_(now, 'yyyy')), Number(fmt_(now, 'M'))).forEach(m =>
+    listFolderFiles_(sentSubfolder_(m).getId()).forEach(f => {
+      const t = extractText_(DriveApp.getFileById(f.id).getBlob());
+      console.log((isTaxInvoiceDoc_(t) ? 'חשבונית  ' : 'לא-חשבונית') + ' | ' + f.name + ' | ' + compact_(t).length);
+    }));
 }
