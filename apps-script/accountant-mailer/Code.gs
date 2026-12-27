@@ -93,7 +93,7 @@ function scanInvoices_(started) {
   const labels = getLabelIds_();
   const q = CONFIG.GMAIL_QUERY + ' -label:' + CONFIG.LABEL_CHECKED;
 
-  const res = Gmail.Users.Messages.list('me', { q: q, maxResults: CONFIG.MAX_MESSAGES_PER_RUN });
+  const res = retry_(() => Gmail.Users.Messages.list('me', { q: q, maxResults: CONFIG.MAX_MESSAGES_PER_RUN }));
   const ids = (res.messages || []).map(m => m.id);
 
   for (const id of ids) {
@@ -245,11 +245,11 @@ function emailAsPdf_(msg) {
 function extractText_(blob) {
   let id = null;
   try {
-    const file = Drive.Files.create(
+    const file = retry_(() => Drive.Files.create(
       { name: 'osek-ocr-tmp-' + Date.now(), mimeType: MimeType.GOOGLE_DOCS },
       blob,
       { ocrLanguage: 'iw' } // Drive דורש 'iw' לעברית ('he' נכשל ב-Invalid Value)
-    );
+    ));
     id = file.id;
     return DocumentApp.openById(id).getBody().getText();
   } catch (e) {
@@ -311,12 +311,12 @@ function listFolderFiles_(folderId) {
   const files = [];
   let pageToken = null;
   do {
-    const res = Drive.Files.list({
+    const res = retry_(() => Drive.Files.list({
       q: "'" + folderId + "' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'",
       fields: 'nextPageToken, files(id,name,mimeType,size,md5Checksum,createdTime,properties)',
       pageSize: 200,
       pageToken: pageToken,
-    });
+    }));
     (res.files || []).forEach(f => files.push(f));
     pageToken = res.nextPageToken;
   } while (pageToken);
@@ -470,13 +470,26 @@ function tick() {
   }
 }
 
+/** ניסיון חוזר לתקלות רגעיות של Google. רק לפעולות שבטוח לחזור עליהן, לא לשליחת מיילים. */
+function retry_(fn) {
+  const waits = [2000, 5000, 12000];
+  for (let i = 0; ; i++) {
+    try { return fn(); } catch (e) {
+      const temporary = /unavailable|internal error|backend error|try again|timed? ?out|rate limit|empty response|\b50[0234]\b|שגיאה פנימית|נסו שוב|אינו זמין/i.test(String(e));
+      if (!temporary || i >= waits.length) throw e;
+      console.warn('תקלה רגעית, ניסיון חוזר ' + (i + 1) + ': ' + e);
+      Utilities.sleep(waits[i]);
+    }
+  }
+}
+
 function readTab_(tab, lastCol) {
-  return Sheets.Spreadsheets.Values.get(SHEET.ID, "'" + tab + "'!A2:" + lastCol,
-    { valueRenderOption: 'UNFORMATTED_VALUE', dateTimeRenderOption: 'FORMATTED_STRING' }).values || [];
+  return retry_(() => Sheets.Spreadsheets.Values.get(SHEET.ID, "'" + tab + "'!A2:" + lastCol,
+    { valueRenderOption: 'UNFORMATTED_VALUE', dateTimeRenderOption: 'FORMATTED_STRING' })).values || [];
 }
 
 function writeAt_(a1, values) {
-  Sheets.Spreadsheets.Values.update({ values: values }, SHEET.ID, a1, { valueInputOption: 'USER_ENTERED' });
+  retry_(() => Sheets.Spreadsheets.Values.update({ values: values }, SHEET.ID, a1, { valueInputOption: 'USER_ENTERED' }));
 }
 
 /** טקסט חופשי לתא: גרש מוביל, כדי שטקסט ממסמך לא יהפוך לנוסחה או למספר. */
@@ -530,15 +543,43 @@ function syncFolder_(started) {
       const text = readable ? extractText_(DriveApp.getFileById(f.id).getBlob()) : '';
       if (isBlocked_(f, text)) { moveToSub_(f, folder, SHEET.SKIPPED); return; }
       const x = parseInvoice_(text, new Date(f.createdTime), f);
-      const same = x.number && rows.some(r => String(r[3]) === x.number && Number(r[4]) === x.total);
-      if (same) x.notes.push('ייתכן כפילות: מספר וסכום זהים לשורה קיימת');
-      writeAt_("'" + SHEET.EXP + "'!A" + next, [expenseRow_(x, next, f)]);
-      rows.push([x.date, x.supplier, '', x.number, x.total]);
+      const plan = duplicatePlan_(rows, x);
+      if (plan.action === 'skip') { moveToSub_(f, folder, SHEET.DUPS); return; }
+      const at = plan.action === 'replace' ? plan.index : next - 2;
+      if (plan.action === 'note') x.notes.push('אותו מספר חשבונית מופיע בשורה ' + (plan.index + 2) + ', לבדוק');
+      const old = plan.action === 'replace' ? String(rows[at][14] || '') : '';
+      const values = expenseRow_(x, at + 2, f);
+      writeAt_("'" + SHEET.EXP + "'!A" + (at + 2), [values]);
+      rows[at] = [x.date, x.supplier, '', x.number, x.total == null ? '' : x.total, '', '', '', '', '', 'ממתין', '', '', '', f.id];
+      if (plan.action !== 'replace') next++;
+      if (old) moveOldToDups_(old);
       ids.add(f.id);
       if (f.md5Checksum) hashes.add(f.md5Checksum);
-      next++;
     });
   }));
+}
+
+/**
+ * אותה חשבונית יכולה להגיע גם כקובץ וגם כגוף המייל.
+ * skip = כבר יש שורה מלאה או זהה. replace = יש שורה ממתינה בלי סכום והקובץ החדש מלא. note = לא חד-משמעי, להחלטת אבי.
+ */
+function duplicatePlan_(rows, x) {
+  if (!x.number || x.number.replace(/\D/g, '').length < 4) return { action: 'add' };
+  const norm = s => compact_(s).replace(/(בעמ|ltd)$/, '');
+  const i = rows.findIndex(r => String(r[3]) === x.number);
+  if (i === -1) return { action: 'add' };
+  const oldTotal = rows[i][4] === '' || rows[i][4] == null ? null : Number(rows[i][4]);
+  const a = norm(rows[i][1]), b = norm(x.supplier);
+  const sameSupplier = Boolean(a && b) && (a.indexOf(b) !== -1 || b.indexOf(a) !== -1);
+  if (oldTotal != null && x.total != null) return { action: oldTotal === x.total && sameSupplier ? 'skip' : 'note', index: i };
+  if (!sameSupplier) return { action: 'note', index: i };
+  if (x.total == null) return { action: 'skip', index: i };
+  return { action: rows[i][10] === 'ממתין' ? 'replace' : 'note', index: i };
+}
+
+function moveOldToDups_(fileId) {
+  const parents = DriveApp.getFileById(fileId).getParents();
+  if (parents.hasNext()) moveToSub_({ id: fileId, name: fileId }, parents.next(), SHEET.DUPS);
 }
 
 function expenseRow_(x, r, f) {
@@ -621,7 +662,7 @@ function sendApproved_() {
     if (r[10] !== 'לשלוח') return;
     const row = i + 2;
     if (!r[14]) { writeAt_("'" + SHEET.EXP + "'!K" + row, [['ממתין', '', txt_('אין קובץ לשליחה, להעלות לתיקיית החודש')]]); return; }
-    const meta = Drive.Files.get(String(r[14]), { fields: 'id,name,mimeType,size,md5Checksum,parents,properties' });
+    const meta = retry_(() => Drive.Files.get(String(r[14]), { fields: 'id,name,mimeType,size,md5Checksum,parents,properties' }));
     if (meta.properties && meta.properties.sentToAccountant) { // כבר יצא: רק לסמן, לא לשלוח שוב
       writeAt_("'" + SHEET.EXP + "'!K" + row, [['נשלח', meta.properties.sentToAccountant]]);
       return;
@@ -633,7 +674,7 @@ function sendApproved_() {
   const body = 'מצורפות ' + batch.length + ' חשבוניות:\n\n' +
     batch.map((x, i) => (i + 1) + '. ' + [x.r[0], x.r[1], x.r[3], x.r[4] ? x.r[4] + ' ' + x.r[5] : ''].filter(Boolean).join(' | ')).join('\n') + '\n';
   sendInChunks_(subject, body, batch.map(x => fileBlob_(x.f)));
-  batch.forEach(x => Drive.Files.update({ properties: { sentToAccountant: today } }, x.f.id)); // קודם סימון, נגד שליחה כפולה
+  batch.forEach(x => retry_(() => Drive.Files.update({ properties: { sentToAccountant: today } }, x.f.id))); // קודם סימון, נגד שליחה כפולה
   batch.forEach(x => writeAt_("'" + SHEET.EXP + "'!K" + x.row, [['נשלח', today]]));
   rememberHashes_(batch.map(x => x.f.md5Checksum).filter(Boolean));
   batch.forEach(x => {
@@ -665,9 +706,9 @@ function parseCardcom_(html) {
 /** הכנסות: דוח העסקאות היומי של מסוף העוסק (גם אם המייל כבר באשפה). */
 function importIncome_() {
   const label = getLabelIds_()[CONFIG.LABEL_INCOME];
-  const res = Gmail.Users.Messages.list('me', {
+  const res = retry_(() => Gmail.Users.Messages.list('me', {
     q: 'from:report@secure.cardcom.co.il subject:"דוח עסקאות" newer_than:6d -label:' + CONFIG.LABEL_INCOME, includeSpamTrash: true, maxResults: 20,
-  });
+  }));
   const msgs = (res.messages || []).reverse();
   if (!msgs.length) return;
   const have = readTab_(SHEET.INC, 'I');
@@ -707,9 +748,10 @@ function sendSummary_(now) {
   const exp = readTab_(SHEET.EXP, 'P'), inc = readTab_(SHEET.INC, 'I');
   const pending = exp.filter(r => r[10] === 'ממתין');
   const sent = exp.filter(r => r[10] === 'נשלח' && r[11] === d(now));
+  const undated = exp.filter(r => r[10] === 'נשלח' && !r[11]);
   const yesterday = d(new Date(now.getTime() - 864e5));
   const recent = inc.filter(r => r[0] === yesterday || r[0] === d(now));
-  const month = (Sheets.Spreadsheets.Values.get(SHEET.ID, "'" + SHEET.SUM + "'!A7:J19").values || []).find(r => r[0] === fmt_(now, 'MM/yyyy'));
+  const month = (retry_(() => Sheets.Spreadsheets.Values.get(SHEET.ID, "'" + SHEET.SUM + "'!A7:J19")).values || []).find(r => r[0] === fmt_(now, 'MM/yyyy'));
 
   let z = 'דוח Z של היום עוד לא הגיע';
   const zm = Gmail.Users.Messages.list('me', { q: 'from:report@out.cardcom.co.il subject:"דוח Z" "' + SHEET.TERMINAL + '" newer_than:1d', includeSpamTrash: true, maxResults: 3 }).messages || [];
@@ -724,6 +766,9 @@ function sendSummary_(now) {
     '<h3>ממתינות לאישור שלך: ' + pending.length + (pending.length ? ', ' + ils(pending.reduce((a, r) => a + Number(r[8] || 0), 0)) : '') + '</h3>' +
     (pending.length ? table(['תאריך', 'ספק', 'מס\' חשבונית', 'סה"כ', 'הערה'], pending.map(r => [r[0], r[1], r[3], ils(r[8]), r[12]])) : '<p>אין חשבוניות חדשות.</p>') +
     '<p><a href="' + url + '#gid=101">פתיחת גיליון ההוצאות</a>. כדי לשלוח לרו"ח, לשנות סטטוס ל"לשלוח".</p>' +
+    (undated.length ? '<h3 style="color:#b00020">סומנו "נשלח" בלי תאריך שליחה: ' + undated.length + '</h3>' +
+      table(['תאריך', 'ספק', 'מס\' חשבונית', 'סה"כ'], undated.map(r => [r[0], r[1], r[3], ils(r[8])])) +
+      '<p>הסקריפט לא שלח אותן. כדי לשלוח, לשנות ל"לשלוח". אם נשלחו בדרך אחרת, למלא תאריך בעמודה "נשלח לרו&quot;ח".</p>' : '') +
     (sent.length ? '<h3>נשלחו היום לרו"ח: ' + sent.length + '</h3>' + table(['ספק', 'מס\' חשבונית', 'סה"כ'], sent.map(r => [r[1], r[3], ils(r[8])])) : '') +
     '<h3>הכנסות מאתמול</h3>' + (recent.length ? table(['תאריך', 'לקוח', 'סוג', 'סכום'], recent.map(r => [r[0], r[1], r[2], ils(r[4])])) : '<p>אין.</p>') +
     '<p>היום ב-Cardcom: ' + esc(z) + '</p>' +
