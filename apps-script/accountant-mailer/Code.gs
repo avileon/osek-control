@@ -600,7 +600,7 @@ function moveOldToDups_(fileId) {
 function expenseRow_(x, r, f) {
   const ils = x.currency === 'ILS';
   const vat = !ils ? 0 : x.vat != null ? x.vat : x.total != null ? '=ROUND(E' + r + '*' + SHEET.VAT + '/(1+' + SHEET.VAT + '),2)' : '';
-  return [x.date, txt_(x.supplier), '', txt_(x.number), x.total == null ? '' : x.total, x.currency,
+  return [x.date, txt_(x.supplier), txt_(x.description), txt_(x.number), x.total == null ? '' : x.total, x.currency,
     ils ? 1 : '=INDEX(GOOGLEFINANCE("CURRENCY:' + x.currency + 'ILS","price",A' + r + '-1),2,2)',
     vat, '=ROUND(E' + r + '*G' + r + ',2)', '=I' + r + '-H' + r, 'ממתין', '', txt_(x.notes.join('. ')),
     '=HYPERLINK("https://drive.google.com/file/d/"&O' + r + '&"/view","פתח")', f.id, txt_(f.md5Checksum)];
@@ -665,6 +665,16 @@ function parseInvoice_(raw, created, f) {
   out.supplier = (f.properties && f.properties.supplier) || (app && !(f.properties && f.properties.source) && app[1]) || (line || '').slice(0, 60) || 'לא זוהה';
 
   if (raw && !new RegExp(he).test(flat) && !/\binvoice\b/i.test(flat) && !(f.properties && f.properties.source === 'gmail')) notes.push('לא זוהתה "חשבונית מס" במסמך, לבדוק');
+
+  // מוביט (Moovit-Pango): "הודעת חיוב" חודשית על נסיעות. אין בה "חשבונית מס", אבל היא קבילה בצירוף פירוט הנסיעות
+  if (/moovit|מוביט/i.test(flat) && /הודעת חיוב/.test(flat)) {
+    out.supplier = 'מוביט';
+    out.description = 'תחבורה ציבורית';
+    out.number = (flat.match(/הודעת חיוב[^\d]{0,12}(\d{6,})/) || flat.match(/(?<![\d.\/])(\d{8,10})(?!\d)[^\d]{0,12}הודעת חיוב/) || [])[1] || out.number;
+    const note = notes.findIndex(n => /לא זוהתה/.test(n));
+    if (note >= 0) notes.splice(note, 1);
+    notes.push('לצרף לרו"ח פירוט נסיעות');
+  }
   return out;
 }
 
