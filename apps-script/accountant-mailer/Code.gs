@@ -8,7 +8,7 @@
  *   4. רק שורה שסומנה "לשלוח" נשלחת לרו"ח.
  *   5. אחרי 18:00 נשלח סיכום יומי לאבי.
  *
- * ידני: testSyncNow, testSummaryNow, testScanNow, setup, uninstall
+ * ידני: testSyncNow, testSummaryNow, testScanNow, mergeMonthFolders, setup, uninstall
  */
 
 const CONFIG = {
@@ -498,7 +498,7 @@ function txt_(s) { return s ? "'" + String(s) : ''; }
 /** שומר חשבונית מהמייל בתיקיית החודש. היא נכנסת לגיליון ב-syncFolder_ וממתינה לאישור. */
 function saveToMonthFolder_(blobs, date, supplier) {
   const y = Number(fmt_(date, 'yyyy')), m = Number(fmt_(date, 'M'));
-  const preferred = ('0' + m).slice(-2) + '-' + y;
+  const preferred = y + '-' + ('0' + m).slice(-2); // YYYY-MM, אותו שם שהשרת osek-control יוצר (src/invoices/drive.js)
   const folders = findMonthFolders_(y, m);
   const folder = folders.find(f => f.getName() === preferred) || folders[0] ||
     DriveApp.getFolderById(CONFIG.ROOT_FOLDER_ID).createFolder(preferred);
@@ -780,3 +780,38 @@ function sendSummary_(now) {
 function testSummaryNow() { sendSummary_(new Date()); }
 /** ידני: מריץ סנכרון קבצים והכנסות, בלי לשלוח לרו"ח. */
 function testSyncNow() { syncFolder_(Date.now()); importIncome_(); console.log('סנכרון הסתיים'); }
+
+/** ידני: מאחד תיקיות "MM-YYYY" לתוך "YYYY-MM". מזהי הקבצים לא משתנים, כך שהקישורים בגיליון ממשיכים לעבוד. */
+function mergeMonthFolders() {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(5 * 60 * 1000); // לא במקביל ל-tick
+  try {
+    const list = parent => { const a = [], it = parent.getFolders(); while (it.hasNext()) a.push(it.next()); return a; };
+    const all = list(DriveApp.getFolderById(CONFIG.ROOT_FOLDER_ID));
+    all.forEach(src => {
+      const p = src.getName().trim().match(/^(\d{2})-(\d{4})$/);
+      if (!p) return;
+      const name = p[2] + '-' + p[1];
+      const dst = all.find(f => f.getName().trim() === name);
+      if (!dst) { src.setName(name); console.log('שונה שם: ' + name); return; }
+      mergeInto_(src, dst, list);
+    });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function mergeInto_(src, dst, list) {
+  let moved = 0;
+  const files = [], it = src.getFiles();
+  while (it.hasNext()) files.push(it.next());
+  files.forEach(f => { f.moveTo(dst); moved++; });
+  const targets = list(dst);
+  list(src).forEach(sub => {
+    const same = targets.find(t => t.getName().trim() === sub.getName().trim());
+    if (same) mergeInto_(sub, same, list); else sub.moveTo(dst);
+  });
+  const empty = !src.getFiles().hasNext() && !src.getFolders().hasNext();
+  if (empty) src.setTrashed(true);
+  console.log(src.getName() + ' → ' + dst.getName() + ': ' + moved + ' קבצים, ' + (empty ? 'התיקייה הריקה באשפה' : 'לא ריקה, נשארה'));
+}
