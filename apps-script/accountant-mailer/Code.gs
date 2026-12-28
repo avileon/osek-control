@@ -478,7 +478,7 @@ function tick() {
   if (!lock.tryLock(5000)) return;
   const started = Date.now();
   try {
-    [() => sendApproved_(), () => scanInvoices_(started), () => syncFolder_(started), () => importIncome_(), () => dailySummary_()]
+    [() => sendApproved_(), () => scanInvoices_(started), () => syncFolder_(started), () => importIncome_(), () => importZ_(), () => dailySummary_()]
       .forEach(step => { try { step(); } catch (e) { console.error(e && e.stack || e); notifyError_(e); } });
   } finally {
     lock.releaseLock();
@@ -744,6 +744,91 @@ function importIncome_() {
   });
 }
 
+/**
+ * דוח Z: מה ששולם שלא באשראי (מזומן, צ'קים, "אחר" = העברה). עסקאות אשראי נקלטות מדוח העסקאות.
+ * שורה לכל פריט, או שורה אחת לסכום כולו אם אי אפשר לדעת אילו פריטים שולמו שלא באשראי.
+ */
+function parseZ_(html) {
+  const clean = s => s.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
+  const num = s => Number(String(s).replace(/,/g, ''));
+  const span = id => { const m = html.match(new RegExp('id="' + id + '"[^>]*>\\s*(-?[\\d,.]+)')); if (!m) throw new Error('דוח Z: חסר השדה ' + id); return num(m[1]); };
+  const text = clean(html);
+  const no = (text.match(/דוח Z מספר (\d+)/) || [])[1];
+  const term = (text.match(/קופה (\d+)/) || [])[1];
+  const d = text.match(/תאריך ביצוע דוח (\d{2})\/(\d{2})\/(\d{4})/);
+  if (!no || !term || !d) throw new Error('דוח Z: לא נקראו מספר, מסוף או תאריך');
+  const totals = text.match(/סיכום חיובים (-?[\d,.]+) .*?זיכויים (-?[\d,.]+)/);
+  if (!totals) throw new Error('דוח Z: לא נקראו סיכומי חיובים וזיכויים');
+  const items = table => (((html.match(new RegExp('<table id="' + table + '"[\\s\\S]*?</table>')) || [''])[0]).split('</tr>'))
+    .map(tr => (tr.match(/<td[^>]*>[\s\S]*?<\/td>/g) || []).map(clean))
+    .filter(c => c.length === 4 && /^-?[\d,]+\.\d+$/.test(c[3])).map(c => ({ text: c[1], amount: num(c[3]) }));
+  const rows = [];
+  const side = (ids, table, sign, type) => {
+    const sum = Math.round(ids.reduce((a, id) => a + span(id), 0) * 100) / 100;
+    const count = ids.reduce((a, id) => a + span(id + 'q'), 0);
+    if (!sum) return;
+    const list = items(table), hits = [];
+    if (list.length <= 15) for (let mask = 1; mask < 1 << list.length; mask++) {
+      const pick = list.filter((x, i) => mask >> i & 1);
+      if (pick.length === count && Math.abs(pick.reduce((a, x) => a + x.amount, 0) - sum) < 0.005) hits.push(pick);
+    }
+    const same = p => p.map(x => x.amount).sort().join();
+    const found = hits.length && hits.every(p => same(p) === same(hits[0]));
+    (found ? hits[0].map(x => ({ amount: x.amount, text: hits.length === 1 ? x.text : '' })) : [{ amount: sum, text: count > 1 ? count + ' מסמכים יחד' : '' }])
+      .forEach(x => rows.push({ id: 'Z' + no + '-' + (rows.length + 1), amount: sign * x.amount, type: type, text: x.text }));
+  };
+  // ביום בלי חיובים או בלי זיכויים, Cardcom משמיט את החלק הזה מהדוח
+  if (num(totals[1])) side(['lvlvMazuman', 'lblvCHack', 'lblvOther'], 'TblBill', 1, 'לא באשראי');
+  if (num(totals[2])) side(['lvlrMazuman', 'lblrCHack', 'lblrOther'], 'tblRetur', -1, 'זיכוי לא באשראי');
+  return { terminal: term, date: d[3] + '-' + d[2] + '-' + d[1], rows: rows };
+}
+
+/**
+ * לאן נכנס תשלום מדוח Z: כבר קיים (skip), שורה ידנית באותו סכום מ-60 הימים האחרונים שעוד לא
+ * שויכה לדוח Z (match, מתעדכנת רק ההערה), או שורה חדשה (add).
+ */
+function zPlan_(inc, x, date) {
+  const key = new RegExp('(^|[^\\w-])' + x.id + '(?!\\d)');
+  if (inc.some(r => key.test(String(r[3] || '')) || key.test(String(r[8] || '')))) return { action: 'skip' };
+  const day = s => { const m = String(s).match(/^(\d{2})\/(\d{2})\/(\d{4})$/); return m ? Date.UTC(m[3], m[2] - 1, m[1]) : NaN; };
+  const p = date.split('-'), at = Date.UTC(p[0], p[1] - 1, p[2]);
+  const i = inc.findIndex(r => {
+    const age = (at - day(r[0])) / 864e5;
+    return r[7] !== 'Cardcom' && Math.abs(Number(r[4]) - x.amount) < 0.005 && age >= -3 && age <= 60 &&
+      !/(^|[^\w-])Z\d+-\d+/.test(String(r[3] || '') + ' ' + String(r[8] || ''));
+  });
+  return i < 0 ? { action: 'add' } : { action: 'match', index: i };
+}
+
+/** הכנסות שלא באשראי, מדוח Z היומי (גם אם המייל כבר באשפה). */
+function importZ_() {
+  const label = getLabelIds_()[CONFIG.LABEL_INCOME];
+  const res = retry_(() => Gmail.Users.Messages.list('me', {
+    q: 'from:report@out.cardcom.co.il subject:"דוח Z" "' + SHEET.TERMINAL + '" newer_than:6d -label:' + CONFIG.LABEL_INCOME, includeSpamTrash: true, maxResults: 20,
+  }));
+  const msgs = (res.messages || []).reverse();
+  if (!msgs.length) return;
+  const inc = readTab_(SHEET.INC, 'I');
+  msgs.forEach(({ id }) => {
+    const z = parseZ_(GmailApp.getMessageById(id).getBody());
+    if (z.terminal === SHEET.TERMINAL) z.rows.forEach(x => {
+      const plan = zPlan_(inc, x, z.date);
+      if (plan.action === 'match') {
+        const r = inc[plan.index];
+        while (r.length < 9) r.push('');
+        r[8] = (r[8] ? r[8] + '. ' : '') + 'התקבל תשלום, דוח ' + x.id;
+        writeAt_("'" + SHEET.INC + "'!I" + (plan.index + 2), [[txt_(r[8])]]);
+      } else if (plan.action === 'add') {
+        const n = inc.length + 2;
+        const note = 'להשלים לקוח ומספר חשבונית' + (x.text ? ': ' + x.text : '');
+        writeAt_("'" + SHEET.INC + "'!A" + n, [[z.date, '', x.type, txt_(x.id), x.amount, '=ROUND(E' + n + '/(1+' + SHEET.VAT + '),2)', '=E' + n + '-F' + n, 'דוח Z', txt_(note)]]);
+        inc.push([z.date.split('-').reverse().join('/'), '', x.type, x.id, x.amount, '', '', 'דוח Z', note]);
+      }
+    });
+    Gmail.Users.Messages.modify({ addLabelIds: [label] }, 'me', id);
+  });
+}
+
 /** סיכום יומי לאבי אחרי 18:00 (לא לרו"ח). */
 function dailySummary_() {
   const now = new Date(), today = fmt_(now, 'yyyy-MM-dd');
@@ -785,7 +870,7 @@ function sendSummary_(now) {
       table(['תאריך', 'ספק', 'מס\' חשבונית', 'סה"כ'], undated.map(r => [r[0], r[1], r[3], ils(r[8])])) +
       '<p>הסקריפט לא שלח אותן. כדי לשלוח, לשנות ל"לשלוח". אם נשלחו בדרך אחרת, למלא תאריך בעמודה "נשלח לרו&quot;ח".</p>' : '') +
     (sent.length ? '<h3>נשלחו היום לרו"ח: ' + sent.length + '</h3>' + table(['ספק', 'מס\' חשבונית', 'סה"כ'], sent.map(r => [r[1], r[3], ils(r[8])])) : '') +
-    '<h3>הכנסות מאתמול</h3>' + (recent.length ? table(['תאריך', 'לקוח', 'סוג', 'סכום'], recent.map(r => [r[0], r[1], r[2], ils(r[4])])) : '<p>אין.</p>') +
+    '<h3>הכנסות מאתמול</h3>' + (recent.length ? table(['תאריך', 'לקוח', 'סוג', 'סכום'], recent.map(r => [r[0], r[1] || r[8], r[2], ils(r[4])])) : '<p>אין.</p>') +
     '<p>היום ב-Cardcom: ' + esc(z) + '</p>' +
     (month ? '<h3>מצטבר ' + esc(month[0]) + '</h3>' + table(['הכנסות כולל מע"מ', 'הוצאות כולל מע"מ', 'הפרש לפני מע"מ', 'מע"מ משוער'], [[month[1], month[4], month[7], month[8]]]) : '') + '</div>';
   MailApp.sendEmail({ to: Session.getEffectiveUser().getEmail(), name: 'סיכום יומי - העוסק', subject: 'סיכום יומי ' + d(now) + ': ' + pending.length + ' חשבוניות ממתינות לאישור', htmlBody: html });
@@ -794,7 +879,7 @@ function sendSummary_(now) {
 /** ידני: שולח לך עכשיו את הסיכום היומי. */
 function testSummaryNow() { sendSummary_(new Date()); }
 /** ידני: מריץ סנכרון קבצים והכנסות, בלי לשלוח לרו"ח. */
-function testSyncNow() { syncFolder_(Date.now()); importIncome_(); console.log('סנכרון הסתיים'); }
+function testSyncNow() { syncFolder_(Date.now()); importIncome_(); importZ_(); console.log('סנכרון הסתיים'); }
 
 /** ידני: מאחד תיקיות "MM-YYYY" לתוך "YYYY-MM". מזהי הקבצים לא משתנים, כך שהקישורים בגיליון ממשיכים לעבוד. */
 function mergeMonthFolders() {
