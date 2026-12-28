@@ -53,8 +53,11 @@ export async function syncGmail() {
           buffer: b64(att.data.data), filename: p.filename, mime: p.mimeType === 'application/octet-stream' ? 'application/pdf' : p.mimeType,
           source: 'gmail', sourceRef: id, sender, subject: header(msg, 'subject'),
           receivedAt: new Date(Number(msg.internalDate)).toISOString(),
+          skipEntities: config.gmail.skipEntities,
         });
-        r.duplicate ? stats.duplicates++ : stats[r.entity]++;
+        if (r.skipped) stats.skipped++;
+        else if (r.duplicate) stats.duplicates++;
+        else stats[r.entity]++;
         results.push(r);
       }
       db.prepare("INSERT OR IGNORE INTO processed_messages(source, ref, result) VALUES('gmail', ?, ?)").run(id, JSON.stringify(results));

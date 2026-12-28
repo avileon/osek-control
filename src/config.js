@@ -33,6 +33,8 @@ export const config = {
       user: r('GMAIL_USER', 'avi@vibit.co.il'),
       query: r('GMAIL_QUERY', 'has:attachment (filename:pdf OR filename:jpg OR filename:jpeg OR filename:png) (חשבונית OR קבלה OR invoice OR receipt OR "חשבון עסקה") -in:sent -label:osek-processed'),
       backfillDays: Number(r('GMAIL_BACKFILL_DAYS', '30')),
+      // חשבוניות העוסק מהמייל נשמרות רק ע"י apps-script/accountant-mailer, כדי שלא יהיו עותקים כפולים. none = לשמור הכל.
+      skipEntities: r('GMAIL_SKIP_ENTITIES', 'osek').split(',').map((s) => s.trim()).filter(Boolean),
       processedLabel: r('GMAIL_PROCESSED_LABEL', 'osek-processed'),
     };
   },

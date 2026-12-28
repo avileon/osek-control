@@ -25,8 +25,8 @@ function safeName(s) {
 }
 
 /**
- * @param {{buffer:Buffer, filename:string, mime:string, source:string, sourceRef?:string, sender?:string, subject?:string, receivedAt?:string, forceEntity?:string}} input
- * @returns {Promise<{id:number, duplicate?:boolean, entity:string}>}
+ * @param {{buffer:Buffer, filename:string, mime:string, source:string, sourceRef?:string, sender?:string, subject?:string, receivedAt?:string, forceEntity?:string, skipEntities?:string[]}} input
+ * @returns {Promise<{id?:number, skipped?:boolean, duplicate?:boolean, entity:string}>}
  */
 export async function ingestInvoice(input) {
   const hash = sha256(input.buffer);
@@ -36,6 +36,7 @@ export async function ingestInvoice(input) {
   const text = await extractText(input.buffer, input.mime);
   const c = classify(text, { osek: config.osek, company: config.company });
   const entity = input.forceEntity || c.entity;
+  if (input.skipEntities?.includes(entity)) return { entity, skipped: true };
   const receivedAt = input.receivedAt || new Date().toISOString();
   // חודש לפי תאריך המסמך אם הוא סביר (עד 120 יום אחורה), אחרת לפי תאריך הקבלה
   const docOk = c.docDate && Math.abs(new Date(c.docDate) - new Date(receivedAt)) < 120 * 864e5;

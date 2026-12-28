@@ -129,13 +129,11 @@ function processMessage_(id, since) {
   const exclude = needles_(CONFIG.EXCLUDE_NAMES);
   const invoiceWords = needles_(CONFIG.INVOICE_WORDS);
 
-  const atts = msg.getAttachments({ includeInlineImages: false, includeAttachments: true })
-    .filter(a => {
-      const ct = String(a.getContentType()).toLowerCase();
-      const isPdf = ct.indexOf('pdf') !== -1 || /\.pdf$/i.test(a.getName());
-      const isImg = ct.indexOf('image/') === 0 && a.getSize() >= CONFIG.MIN_IMAGE_BYTES;
-      return (isPdf || isImg) && a.getSize() <= CONFIG.MAX_ATTACHMENT_BYTES;
-    });
+  const isPdf = (ct, name) => /pdf/i.test(String(ct)) || /\.pdf$/i.test(String(name));
+  const images = msg.getAttachments({ includeInlineImages: false, includeAttachments: true })
+    .filter(a => !isPdf(a.getContentType(), a.getName()) && /^image\//i.test(String(a.getContentType())) &&
+      a.getSize() >= CONFIG.MIN_IMAGE_BYTES && a.getSize() <= CONFIG.MAX_ATTACHMENT_BYTES);
+  const atts = pdfParts_(id, isPdf).concat(images);
 
   const hashes = loadHashes_();
   const matched = [];
@@ -180,6 +178,23 @@ function processMessage_(id, since) {
   if (needsReview) return 'review';
   if (sawInvoice || ownDoc) return 'not_mine';
   return notInvoice ? 'not_invoice' : 'checked';
+}
+
+/** כל קובצי ה-PDF במייל, ישירות מה-Gmail API. getAttachments מפספס PDF שמסומן inline (למשל iCount עם לוגו). */
+function pdfParts_(id, isPdf) {
+  const parts = [];
+  const walk = p => {
+    if (!p) return;
+    if (p.filename && p.body && p.body.attachmentId && isPdf(p.mimeType, p.filename) &&
+      Number(p.body.size || 0) <= CONFIG.MAX_ATTACHMENT_BYTES) parts.push(p);
+    (p.parts || []).forEach(walk);
+  };
+  walk(retry_(() => Gmail.Users.Messages.get('me', id, { format: 'full' })).payload);
+  return parts.map(p => {
+    const data = retry_(() => Gmail.Users.Messages.Attachments.get('me', id, p.body.attachmentId)).data;
+    const bytes = typeof data === 'string' ? Utilities.base64DecodeWebSafe(data) : data;
+    return Utilities.newBlob(bytes, 'application/pdf', p.filename);
+  });
 }
 
 /**
